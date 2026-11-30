@@ -1,0 +1,44 @@
+{
+  "version": "1",
+  "hosts": {
+    "ulanqab-dsw": {
+      "backend": "ssh_host",
+      "ssh_target": "root@<ULANQAB_DSW_IP>",
+      "ssh_port": 22,
+      "accelerator": "nvidia",
+      "gpu_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+      "external_gpu_policy": "yield_gpu",
+      "gpu_cooldown_s": 120,
+      "work_root": "/mnt/cpfs/workspace/dispatch-runs",
+      "tags": ["nvidia", "a100", "dsw"]
+    },
+    "hangzhou-dlc-ppu": {
+      "backend": "batch_cli",
+      "accelerator": "ppu",
+      "gpu_ids": [0, 1],
+      "work_root": "/mnt/cpfs/workspace/dispatch-runs",
+      "tags": ["ppu", "dlc", "hangzhou"],
+      "backend_config": {
+        "adapter_argv": [
+          "python3",
+          "~/.gemini/config/skills/aliyun-pai/scripts/pai_dlc_adapter.py"
+        ],
+        "timeout_s": 90,
+        "max_concurrent_jobs": 2,
+        "config": {
+          "profile": "hangzhou-ppu",
+          "priority": 6,
+          "job_max_running_time_minutes": 180,
+          "max_queued_jobs": 1,
+          "with_all_mounts": false,
+          "ppu_envsetup": "/usr/local/PPU_SDK/envsetup.sh",
+          "gateway_ssh_target": "root@<HANGZHOU_DSW_IP>",
+          "gateway_ssh_port": 22,
+          "gateway_python": "auto",
+          "gateway_sdk_paths": [],
+          "dry_run": false
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "profiles": {
+    "hangzhou-ppu": {
+      "workspace_id": "<YOUR_HZ_WORKSPACE_ID>",
+      "resource_id": "<YOUR_HZ_QUOTA_ID>",
+      "image": "<YOUR_VPC_ACR_REGISTRY>/<NAMESPACE>/<IMAGE>:<TAG>",
+      "gateway_python_candidates": [
+        "/path/to/your/pai-sdk-venv/bin/python"
+      ],
+      "default_host_paths": [
+        "/mnt/cpfs",
+        "/mnt/data",
+        "/mnt/oss_data"
+      ],
+      "default_data_sources": [
+        {
+          "mount_path": "/mnt/cpfs",
+          "uri": "bmcpfs://<YOUR_BMCPFS_ID>.cn-hangzhou/"
+        }
+      ],
+      "extra_ro_mounts": [
+        {
+          "mount_path": "/mnt/oss_data/",
+          "uri": "oss://<YOUR_DATASET_BUCKET>.oss-cn-hangzhou-internal.aliyuncs.com/",
+          "mount_access": "RO"
+        }
+      ],
+      "user_vpc": {
+        "VpcId": "vpc-<YOUR_VPC_ID>",
+        "SwitchId": "vsw-<YOUR_VSWITCH_ID>",
+        "SecurityGroupId": "sg-<YOUR_SECURITY_GROUP_ID>",
+        "ExtendedCIDRs": [
+          "10.0.0.0/16"
+        ]
+      }
+    },
+    "ulanqab-a100": {
+      "workspace_id": "<YOUR_WLCB_WORKSPACE_ID>",
+      "resource_id": "<YOUR_WLCB_QUOTA_ID>"
+    },
+    "shanghai-l20z": {
+      "workspace_id": "<YOUR_SH_WORKSPACE_ID>",
+      "gateway_python_candidates": [
+        "/path/to/shanghai/pai-sdk-venv/bin/python"
+      ],
+      "default_data_sources": [
+        {
+          "mount_path": "/mnt/data/",
+          "uri": "bmcpfs://<YOUR_SH_BMCPFS_ID>.cn-shanghai/"
+        }
+      ]
+    }
+  },
+  "aliases": {
+    "custom": "hangzhou-ppu"
+  }
+}

@@ -1,0 +1,378 @@
+import errno
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import warnings
+
+from .client import occupied_pods, quota_unavailable
+from .common import (LOG_BYTES, absolute_path, failure, integer, map_dlc_status, mount_info,
+                     object_value, optional_json, read_tail, redact_secrets, request_secrets,
+                     response, sanitize, string_list, string_value, text_value, under_root,
+                     validate_config)
+from .jobs import task_environment
+
+TERMINAL_JOB_STATES = frozenset({"succeeded", "failed", "cancelled"})
+
+
+def preflight(request, sdk_factory):
+    root = validate_config(request)
+    config = request["config"]
+    rendered = text_value(request.get("rendered_cmd"), "rendered_cmd")
+    setup = text_value(request.get("setup_cmd"), "setup_cmd")
+    if config.get("dry_run"):
+        info = {"dry_run": True}
+    else:
+        info = mount_info(root, require_write=True)
+        if info["mount_error"]:
+            return failure(info["mount_error"], **info)
+        for mount in config.get("check_mounts", []):
+            checked = mount_info(absolute_path(mount, "check_mounts entry"))
+            if checked["mount_error"]:
+                return failure(checked["mount_error"], **{**info, "mount_error": checked["mount_error"]})
+        sdk_factory().list_page(page_size=1)
+    if setup.strip() or rendered.strip():
+        shell = shutil.which("bash") or "/bin/sh"
+        script = "\n".join(("set -e", "set +u", setup, "set +u", rendered))
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run([shell, "-c", script], cwd=root,
+                                    env={**os.environ, **task_environment(request)},
+                                    stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, check=False, shell=False,
+                                    timeout=request.get("timeout_s"))
+            if result.returncode:
+                return failure(f"Preflight command exited with {result.returncode}: {read_tail(output)}", **info)
+    return response(**info)
+
+
+def markers_present(root, item):
+    markers = string_list(item.get("done_markers", []), "done_markers")
+    if not markers:
+        return False
+    out_dir = under_root(root, item.get("out_dir"), "out_dir")
+    paths = [under_root(out_dir, marker, "done marker") for marker in markers]
+    return all(path.exists() for path in paths)
+
+
+def select_diagnostic_pods(job):
+    pods = job.get("Pods") or job.get("JobPods") or []
+    if isinstance(pods, dict):
+        pods = pods.get("Pod") or []
+    return sorted((pod for pod in pods if isinstance(pod, dict) and pod.get("PodId")),
+                  key=pod_priority)
+
+
+def pod_priority(pod):
+    if str(pod.get("Status", pod.get("PodStatus", pod.get("Phase", "")))).lower() in ("failed", "error"):
+        return 0
+    names = [str(pod.get(key, "")).lower() for key in ("PodId", "PodName", "Name", "Type", "Role")]
+    if any(name in ("chief", "master") or name.endswith(("chief-0", "master-0")) for name in names):
+        return 1
+    return 2
+
+
+def _failure_details(job, pod, sdk, job_id, pod_id):
+    lines = []
+    errors = []
+    for label, item in (("Job", job), ("Pod", pod)):
+        for field in ("ReasonCode", "ReasonMessage"):
+            if item.get(field):
+                lines.append(f"{label} {field}: {item[field]}")
+    calls = [("GetJobEvents", lambda: sdk.job_events(job_id, max_events_num=5))]
+    if pod_id:
+        calls.append(("GetPodEvents", lambda: sdk.pod_events(
+            job_id, pod_id, pod_uid=pod.get("PodUid"), max_events_num=5)))
+    for label, query in calls:
+        try:
+            lines.extend(f"{label}: {event}" for event in query()[-5:])
+        except Exception as error:
+            errors.append(f"{label} failed: {error}")
+    return lines, errors
+
+
+def probe_attempt(root, item, sdk, dry_run, *, secrets=()):
+    secrets = sorted(set(secrets) | set(getattr(sdk, "secrets", [])), key=len, reverse=True)
+    job_id = item.get("external_job_id") or item.get("job_id")
+    status_warnings = []
+    job = pod = None
+    pod_id = None
+    pod_log_empty = False
+    raw_status = None
+    log = ""
+    attempt_dir = under_root(root, item["attempt_dir"], "attempt_dir") if item.get("attempt_dir") else None
+    done = optional_json(under_root(attempt_dir, "done.json", "done.json")) if attempt_dir else None
+    done_exit = None
+    if done is not None:
+        done_exit = integer(object_value(done, "done.json").get("exit_code"), "done.json exit_code")
+    markers = markers_present(root, item)
+    if dry_run or (isinstance(job_id, str) and job_id.startswith(("dryrun-", "server-dryrun-"))):
+        if done_exit is not None:
+            raw_status = "Succeeded" if done_exit == 0 else "Failed"
+        else:
+            raw_status = "Succeeded" if markers else "Running"
+    else:
+        job = sdk.get(string_value(job_id, "external_job_id"), need_detail=True)
+        raw_status = job.get("Status")
+        pods = select_diagnostic_pods(job)
+        pod_id = item.get("pod_id") or (pods[0]["PodId"] if pods else None)
+        pod = next((entry for entry in pods if entry["PodId"] == pod_id), {})
+        if pod_id:
+            try:
+                log = sdk.logs(job_id, pod_id, pod.get("PodUid"), max_lines=100)
+            except Exception as error:
+                status_warnings.append(f"GetPodLogs failed: {error}")
+        pod_log_empty = not log.strip()
+    observation = {}
+    if attempt_dir:
+        try:
+            with under_root(attempt_dir, "run.log", "run.log").open("rb") as stream:
+                log_stat = os.fstat(stream.fileno())
+                observation.update(log_size=log_stat.st_size, log_mtime=log_stat.st_mtime)
+                if not log.strip():
+                    log = read_tail(stream)
+        except OSError as error:
+            if error.errno != errno.ENOENT:
+                status_warnings.append(f"Could not read run.log: {error}")
+    with warnings.catch_warnings(record=True) as mapped_warnings:
+        warnings.simplefilter("always")
+        mapped_status = map_dlc_status(raw_status)
+    if mapped_status is None:
+        message = str(mapped_warnings[0].message)
+        return None, sanitize(" | ".join([*status_warnings, message]), secrets)
+    status, active, exit_code = mapped_status
+    if not active and status != "cancelled" and done_exit is not None:
+        if done_exit:
+            status, exit_code = "failed", done_exit
+        elif status == "succeeded":
+            exit_code = done_exit
+    if job is not None and (status == "failed" or pod_log_empty):
+        lines, errors = _failure_details(job, pod, sdk, job_id, pod_id)
+        log = "\n".join(filter(None, (log, *lines)))
+        status_warnings.extend(errors)
+    observation.update(job_state=status,
+                       log_tail=sanitize(log, secrets)[-LOG_BYTES:])
+    if item.get("attempt") is not None:
+        observation["attempt"] = integer(item["attempt"], "attempt")
+    if exit_code is not None:
+        observation["exit_code"] = exit_code
+    if item.get("done_markers"):
+        observation["done_markers_present"] = markers
+    return observation, sanitize(" | ".join(status_warnings), secrets) or None
+
+
+def probe(request, sdk_factory, studio_factory=None):
+    root = absolute_path(request.get("work_root"), "work_root")
+    info = mount_info(root)
+    if info["mount_error"]:
+        return failure(info["mount_error"], attempts={}, existing_done_tasks=[], gpus=[], **info)
+    config = request["config"]
+    dry_run = config.get("dry_run", False)
+    sdk = None if dry_run else sdk_factory()
+    attempts = {}
+    probe_warnings = []
+    secrets = list(request_secrets(request))
+    for item in request.get("active_attempts", []):
+        item = object_value(item, "active_attempts entry")
+        task_id = string_value(item.get("task_id"), "task_id")
+        try:
+            observation, warning = probe_attempt(root, item, sdk, dry_run, secrets=secrets)
+        except Exception as error:
+            observation, warning = None, redact_secrets(error)
+        if observation is not None:
+            attempts[task_id] = observation
+        if warning:
+            probe_warnings.append(f"{task_id}: {warning}")
+    done = [string_value(item.get("task_id"), "task_id") for item in request.get("marker_checks", [])
+            if markers_present(root, object_value(item, "marker_checks entry"))]
+    host = object_value(request.get("host", {}), "host")
+    slots = request.get("gpu_ids", host.get("gpu_ids"))
+    if slots is None and request.get("accelerator") == "cpu":
+        slots = []
+    if slots is None:
+        count = request.get("max_concurrent_jobs", config.get("max_concurrent_jobs", 1))
+        slots = range(integer(count, "max_concurrent_jobs"))
+    elif not isinstance(slots, list) or any(type(slot) is not int or slot < 0 for slot in slots):
+        raise ValueError("gpu_ids must be a list of non-negative integers")
+    concurrency = integer(request.get("max_concurrent_jobs", config.get("max_concurrent_jobs", len(slots))),
+                          "max_concurrent_jobs")
+    gpus, capacity_warnings = compute_slot_occupancy(
+        slots, request.get("active_attempts", []), attempts, config, max_concurrent_jobs=concurrency,
+        sdk=sdk, studio=studio_factory, dry_run=dry_run)
+    return response(attempts=attempts, existing_done_tasks=done, gpus=gpus,
+                    warning=" | ".join(probe_warnings + capacity_warnings) or None, **info)
+
+
+def _gpu_count(resource):
+    if isinstance(resource, dict):
+        return resource.get("GPU", resource.get("Gpu", resource.get("gpu")))
+    if isinstance(resource, list):
+        for entry in resource:
+            if (isinstance(entry, dict) and
+                    str(entry.get("ResourceType", entry.get("Name", ""))).lower() == "gpu"):
+                return entry.get("Amount", entry.get("Value"))
+    return resource
+
+
+def _number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def summarize_node_capacity(nodes, *, pod_gpu=None):
+    if not isinstance(nodes, (list, tuple)) or not nodes or not all(isinstance(node, dict) for node in nodes):
+        return None
+
+    pod_gpu = _number(pod_gpu)
+    count_pods = pod_gpu is not None and pod_gpu > 0
+    histogram = {}
+    ready_nodes = gpu_empty_nodes = available_gpu = schedulable_pods = 0
+    available_gpu_exact = 0.0
+    for node in nodes:
+        status = str(node.get("NodeStatus", "")).strip().lower()
+        order = str(node.get("OrderStatus", "")).strip().lower()
+        if (status not in ("", "ready") or order in ("expired", "released", "stopped") or
+                node.get("Unschedulable") or node.get("IsCordoned")):
+            continue
+
+        ready_nodes += 1
+        gpu = node.get("GPU")
+        cap = _number(gpu)
+        if cap is None:
+            cap = _number(_gpu_count(gpu)) or 0.0
+        cap = max(0.0, cap)
+        usage = (_number(node.get(key)) for key in ("RequestGPU", "AllocatedGPU", "LimitGPU"))
+        used = max(0.0, next((value for value in usage if value is not None), 0.0))
+        free_exact = max(0.0, cap - used)
+        free_whole = math.floor(free_exact + 1e-9)
+        histogram[free_whole] = histogram.get(free_whole, 0) + 1
+        available_gpu += free_whole
+        available_gpu_exact += free_exact
+        if cap > 0 and used <= 1e-9:
+            gpu_empty_nodes += 1
+        if count_pods:
+            schedulable_pods += int((free_exact + 1e-9) // pod_gpu)
+
+    return {
+        "total_nodes": len(nodes),
+        "ready_nodes": ready_nodes,
+        "unready_nodes": len(nodes) - ready_nodes,
+        "gpu_empty_nodes": gpu_empty_nodes,
+        "available_gpu": available_gpu,
+        "available_gpu_exact": round(available_gpu_exact, 3),
+        "pod_gpu": int(pod_gpu) if count_pods else None,
+        "schedulable_pods": schedulable_pods if count_pods else None,
+        "node_gpu_availability": [
+            {"available_gpu": gpu, "nodes": count}
+            for gpu, count in sorted(histogram.items(), reverse=True)
+        ],
+    }
+
+
+def _quota_headroom(quota, pod_gpu):
+    details = quota.get("QuotaDetails") or {}
+    node_stats = details.get("NodeStatistics") or {}
+    empty = node_stats.get("EmptyNodeNum")
+    if empty is not None:
+        empty = int(empty)
+        if empty != 0 or pod_gpu <= 0:
+            return max(0, empty)
+        ancestors = details.get("AncestorsAllocatedQuota") or {}
+        if not isinstance(ancestors, dict):
+            return 0
+        ancestor_cpu = _number(ancestors.get("CPU")) or 0
+        ancestor_gpu = _gpu_count(ancestors)
+        allocated_nodes = _number(node_stats.get("AllocatedNodeNum")) or 0
+        min_nodes = _number(node_stats.get("ActualMinNodeNum")) or 0
+        if not (ancestor_cpu > 0 and (ancestor_gpu is None or _number(ancestor_gpu) == 0) and
+                allocated_nodes >= min_nodes > 0):
+            return 0
+    if pod_gpu <= 0:
+        return None
+    for scope in (details, quota):
+        actual = _gpu_count(_first_value(scope, "ActualMinQuota", "ActualGpu", "ActualGPU", "Actual"))
+        allocated = _gpu_count(_first_value(scope, "AllocatedQuota", "AllocatedGpu", "AllocatedGPU", "Allocated"))
+        if actual is not None and allocated is not None:
+            return max(0, int((float(actual) - float(allocated)) // pod_gpu))
+    return None
+
+
+def _first_value(mapping, *keys):
+    return next((mapping[key] for key in keys if mapping.get(key) is not None), None)
+
+
+def _is_terminal(obs):
+    state = obs.get("job_state") if isinstance(obs, dict) else None
+    return isinstance(state, str) and state in TERMINAL_JOB_STATES
+
+
+def _is_definitely_not_queued(obs):
+    state = obs.get("job_state") if isinstance(obs, dict) else None
+    return isinstance(state, str) and (state == "running" or state in TERMINAL_JOB_STATES)
+
+
+def compute_slot_occupancy(slots, active_attempts, attempts_obs, config, *,
+                           max_concurrent_jobs, sdk=None, studio=None, dry_run=False):
+    pods_per_job = integer(config.get("pod_count", 1), "pod_count", 1)
+    leased_slots = {slot for item in active_attempts for slot in item.get("gpu_ids", [])
+                    if type(slot) is int}
+    unleased_slots = [slot for slot in slots if slot not in leased_slots]
+    task_ids = [item.get("task_id") for item in active_attempts]
+    known_tasks = set(task_ids)
+    active_managed = sum(not _is_terminal(attempts_obs.get(task_id)) for task_id in task_ids)
+    active_managed += sum(not _is_terminal(obs) for task_id, obs in attempts_obs.items()
+                          if task_id not in known_tasks)
+    our_queued = sum(not _is_definitely_not_queued(attempts_obs.get(task_id)) for task_id in task_ids)
+    our_queued += sum(not _is_definitely_not_queued(obs) for task_id, obs in attempts_obs.items()
+                      if task_id not in known_tasks)
+    managed_headroom = max(0, max_concurrent_jobs - active_managed)
+    quota_headroom = managed_headroom
+    capacity_warnings = []
+    if sdk is not None and not dry_run:
+        cluster_free_pods = None
+        if studio is not None and config.get("enable_quota_probe", True) and config.get("resource_id"):
+            try:
+                client = studio if hasattr(studio, "list_nodes") or hasattr(studio, "list_quotas") else studio()
+                pod_gpu = config.get("pod_gpu") or 0
+                if pod_gpu > 0 and hasattr(client, "list_nodes"):
+                    try:
+                        nodes = client.list_nodes(quota_id=config["resource_id"], verbose=True)
+                        summary = summarize_node_capacity(nodes, pod_gpu=pod_gpu)
+                        if summary is not None:
+                            cluster_free_pods = summary["schedulable_pods"]
+                    except Exception as error:
+                        if not quota_unavailable(error):
+                            capacity_warnings.append(f"ListNodes failed: {error}")
+                if cluster_free_pods is None and hasattr(client, "list_quotas"):
+                    quotas = client.list_quotas(workspace_id=config.get("workspace_id"),
+                                                quota_id=config["resource_id"], verbose=True)
+                    if quotas:
+                        cluster_free_pods = _quota_headroom(quotas[0], pod_gpu)
+            except Exception as error:
+                if not quota_unavailable(error):
+                    capacity_warnings.append(f"ListQuotas failed: {error}")
+        if cluster_free_pods is None and config.get("quota_total_pods") is not None:
+            total = integer(config["quota_total_pods"], "quota_total_pods")
+            cluster_free_pods = 0
+            try:
+                used_pods = occupied_pods(sdk)
+            except Exception as error:
+                capacity_warnings.append(f"ListJobs quota inventory failed: {error}")
+            else:
+                if used_pods is None:
+                    capacity_warnings.append("Active DLC job pod count is unknown; assuming 0 free cluster pods")
+                else:
+                    cluster_free_pods = max(0, total - used_pods)
+        if cluster_free_pods is not None:
+            limit = config.get("max_queued_jobs")
+            limit = max_concurrent_jobs if limit is None else integer(limit, "max_queued_jobs")
+            cluster_free_jobs = cluster_free_pods // pods_per_job
+            quota_headroom = cluster_free_jobs + max(0, limit - our_queued)
+    additional_free = min(len(unleased_slots), managed_headroom, quota_headroom)
+    busy = set(unleased_slots[additional_free:])
+    return [{"index": slot, "memory_total_mb": 0, "memory_used_mb": 0,
+             "utilization_pct": 0, "external_pids": [], "external_busy": slot in busy}
+            for slot in slots], capacity_warnings

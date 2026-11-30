@@ -1,0 +1,20 @@
+{
+  "name": "hz-ppu16-smoke-example",
+  "description": "Standalone Hangzhou Lingjun 16-PPU job template for pai_ctl.py plan/submit",
+  "cmd": "python3 -c 'import os, socket; print(socket.gethostname(), os.environ.get(\"NODE_RANK\"), os.environ.get(\"NNODES\"))'",
+  "work_root": "/mnt/cpfs/workspace/dlc-runs",
+  "out_dir": "/mnt/cpfs/workspace/dlc-runs/hz-ppu16-smoke/outputs",
+  "attempt_dir": "/mnt/cpfs/workspace/dlc-runs/hz-ppu16-smoke/attempt-001",
+  "config": {
+    "profile": "hangzhou-ppu",
+    "workspace_id": "<WORKSPACE_ID>",
+    "resource_id": "<QUOTA_ID>",
+    "image": "<REGISTRY_VPC_URL>/<NAMESPACE>/<IMAGE>:<TAG>",
+    "priority": 6,
+    "job_max_running_time_minutes": 60,
+    "with_all_mounts": false,
+    "enable_rdma": true,
+    "oversold_type": "ForbiddenQuotaOverSold",
+    "ppu_envsetup": "/usr/local/PPU_SDK/envsetup.sh"
+  }
+}
