@@ -7,7 +7,7 @@ import re
 from .client import _extract_pod_count
 from .common import ACTIVE_DLC_STATUSES, ALL_DLC_STATUSES, object_value, redact_response, response
 from .host import probe_host
-from .jobs import RESOURCE_FIELDS, SETTINGS
+from .jobs import RESOURCE_FIELDS, SETTINGS, SOURCE_FIELDS, VPC_FIELDS
 from .probe import _gpu_count, _number, select_diagnostic_pods
 
 
@@ -112,6 +112,36 @@ def _mapped(row, fields):
             continue
         result[key] = value
     return result
+
+
+def _select(row, fields):
+    return _mapped(row, {key: key for key in fields})
+
+
+def export_job_template(job):
+    template = _select(job, ("Accessibility", "WorkspaceId", "ResourceId", "DisplayName", "Description",
+                             "JobType", "UserCommand", "Priority", "JobMaxRunningTimeMinutes",
+                             "SchedulingStrategy", "SuccessPolicy", "Envs", "DataSources"))
+    if "JobSpecs" in job:
+        template["JobSpecs"] = []
+        for spec in job["JobSpecs"]:
+            clean = _select(spec, ("Type", "Image", "PodCount", "EcsSpec", "RestartPolicy"))
+            if "ResourceConfig" in spec:
+                clean["ResourceConfig"] = _select(spec["ResourceConfig"], ("GPU", "CPU", "Memory", "SharedMemory", "GPUType"))
+            template["JobSpecs"].append(clean)
+    if isinstance(job.get("Settings"), dict):
+        template["Settings"] = _select(job["Settings"], SETTINGS.values())
+    sources = [_select(source, SOURCE_FIELDS) for source in template.pop("DataSources", [])]
+    sources = [source for source in sources if source]
+    if sources:
+        template["DataSources"] = sources
+    if isinstance(job.get("UserVpc"), dict):
+        vpc = _select(job["UserVpc"], (*VPC_FIELDS, "ExtendedCidrs"))
+        if "ExtendedCidrs" in vpc:
+            extended_cidrs = vpc.pop("ExtendedCidrs")
+            vpc.setdefault("ExtendedCIDRs", extended_cidrs)
+        template["UserVpc"] = vpc
+    return template
 
 
 def template_to_job_request(data):

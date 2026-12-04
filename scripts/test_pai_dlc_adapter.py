@@ -97,14 +97,16 @@ class Client:
         return result
 
     def get_job_with_options(self, job_id, request, headers, runtime):
-        assert request.fields == {"need_detail": True}
-        result = {"Status": self.scenario().get("status", "Succeeded"), "Accessibility": "PUBLIC",
-                  "Pods": [{"PodId": "pod-1", "PodUid": "uid-1"}], **self.scenario().get("job", {})}
+        assert type(request.fields.get("need_detail")) is bool
+        scenario = self.scenario()
+        result = {"Status": scenario.get("status", "Succeeded"), "Accessibility": "PUBLIC",
+                  "Pods": [{"PodId": "pod-1", "PodUid": "uid-1"}], **scenario.get("job", {}),
+                  **scenario.get("job_details", {}).get(job_id, {})}
         return self.reply("get_job", job_id, headers, runtime, result)
 
     def get_pod_logs_with_options(self, job_id, pod_id, request, headers, runtime):
         result = self.reply("get_pod_logs", [job_id, pod_id, request.fields],
-                            headers, runtime, {"Logs": ["pod log", "Bearer opaque-fixture"]})
+                            headers, runtime, {"Logs": [] if self.scenario().get("empty_logs") else ["pod log", "Bearer opaque-fixture"]})
         if self.scenario().get("log_error"):
             raise RuntimeError("pod log unavailable")
         return result
@@ -324,6 +326,276 @@ class AdapterTest(unittest.TestCase):
                 result = preflight(request, lambda: self.fail("SDK call"))
                 self.assertIn(errno.errorcode[code], result["mount_error"])
 
+    def test_adapter_discovers_gateway_from_workspace_and_rewrites_endpoints(self):
+        from pai_lib import adapter
+
+        workspace = self.base / "workspace"
+        workspace.mkdir()
+        agents = workspace / "AGENTS.md"
+        agents.write_text("Hangzhou: ssh root@generic.invalid\n"
+                          "Hangzhou-Serving: ssh operator@excluded.invalid -p 2222\n"
+                          "Hangzhou-Secondary: ssh operator@gateway.invalid -p 2222\n")
+        (workspace / "aliyun-pai.local.json").write_text(json.dumps({"profiles": {
+            "task-pool": {
+                "extends": "hz",
+                "agents_md_label": ["Hangzhou-Serving", "Hangzhou-Secondary", "Hangzhou"],
+                "off_limits_labels": ["Hangzhou-Serving"],
+            },
+        }}))
+        cfg = {"profile": "task-pool", "gateway_ssh_target": "AUTO"}
+        with patch.object(adapter, "run_sdk_subprocess", side_effect=lambda request: request["config"]):
+            with patch.dict(os.environ):
+                os.environ.pop("PAI_PROFILES_FILE", None)
+                os.environ.pop("PAI_AGENTS_MD", None)
+                effective = adapter.dispatch(self.request("probe", config=cfg, workspace_dir=str(workspace)), "probe")
+                self.assertEqual(effective["gateway_ssh_target"], "operator@gateway.invalid")
+                self.assertEqual(effective["gateway_ssh_port"], 2222)
+                self.assertEqual([entry["gateway_ssh_target"] for entry in effective["gateway_candidates"]],
+                                 ["operator@gateway.invalid", "root@generic.invalid"])
+                self.assertEqual(effective["endpoint"], "pai-dlc-vpc.cn-hangzhou.aliyuncs.com")
+                self.assertEqual(effective["paistudio_endpoint"], "pai-vpc.cn-hangzhou.aliyuncs.com")
+                self.assertEqual(effective["dsw_endpoint"], "pai-dsw-vpc.cn-hangzhou.aliyuncs.com")
+                effective = adapter.dispatch(self.request("probe", config={
+                    "profile": "task-pool", "workspace_dir": str(workspace),
+                    "gateway_ssh_port": 2201, "use_vpc_endpoints": False,
+                }), "probe")
+                self.assertEqual(effective["gateway_ssh_port"], 2201)
+                self.assertEqual(effective["gateway_ssh_target"], "operator@gateway.invalid")
+                self.assertEqual(effective["endpoint"], "pai-dlc.cn-hangzhou.aliyuncs.com")
+                effective = adapter.dispatch(self.request("probe", config={
+                    "profile": "task-pool", "workspace_dir": str(workspace), "disable_agents_md_gateway": True,
+                }), "probe")
+                self.assertIsNone(effective.get("gateway_ssh_target"))
+                effective = adapter.dispatch(self.request("probe", config={
+                    **cfg, "gateway_ssh_target": "pinned.invalid", "workspace_dir": str(workspace),
+                    "gateway_candidates": [{"gateway_ssh_target": "stale.invalid"}],
+                }), "probe")
+                self.assertEqual(effective["gateway_ssh_target"], "pinned.invalid")
+                self.assertNotIn("gateway_candidates", effective)
+
+    def test_adapter_missing_auto_gateway_errors_or_falls_back_locally(self):
+        missing = str(self.base / "missing.md")
+        config = {**self.config, "profile": "hz", "agents_file": missing}
+        result = self.invoke("probe", config={**config, "gateway_ssh_target": "auto", "dry_run": False})
+        self.assertFalse(result["ok"])
+        self.assertIn("gateway_ssh_target='auto' could not be resolved from AGENTS.md", result["error"])
+        self.assertTrue(self.invoke("probe", config={**config, "gateway_ssh_target": "auto"})["ok"])
+        self.enable_sdk()
+        self.assertTrue(self.invoke("probe", config={**self.config, "profile": "hz", "agents_file": missing})["ok"])
+
+    def test_lookup_matches_tags_without_an_intent_and_reports_job_state(self):
+        self.enable_sdk(jobs=[
+            {"JobId": "other", "Status": "Failed", "Tags": {"SubmissionKey": "different", "RunId": "run"}},
+            {"JobId": "target", "Status": "Running", "ReasonMessage": "training",
+             "Settings": {"Tags": [{"Key": "submission_key", "Value": "submit-key"},
+                                   {"Key": "RunId", "Value": "run"}]}},
+        ])
+        for attempt in ({}, {"attempt_dir": "no-intent"}):
+            result = self.invoke("lookup", submission_key="submit-key", run_id="run", **attempt)
+            self.assertEqual(result, {"ok": True, "error": None, "found": True, "external_job_id": "target",
+                                      "job_state": "running", "state_reason": "training", "raw_status": "Running"})
+        self.assertFalse((self.root / "no-intent").exists())
+        result = self.invoke("lookup", submission_key="unmatched")
+        self.assertEqual(result, {"ok": True, "error": None, "found": False, "external_job_id": None,
+                                  "job_state": None, "state_reason": None, "raw_status": None})
+        self.assertEqual([action for action, _, _ in self.calls()], ["list_jobs"] * 3)
+
+    def test_lookup_identity_tags_on_submit_and_existing_intent(self):
+        self.enable_sdk(job_details={"dlc-new": {"Status": "Failed", "ReasonCode": "WorkerFailed"}})
+        result = self.invoke("submit", run_id="run", task_id="task", attempt_id="attempt",
+                             submission_key="key", out_dir="output", attempt_dir="attempt", rendered_cmd="true")
+        self.assertTrue(result["ok"], result)
+        payload = next(fields for name, fields, _ in self.calls() if name == "create_job")
+        self.assertEqual(payload["Settings"]["Tags"],
+                         {"RunId": "run", "TaskId": "task", "AttemptId": "attempt", "SubmissionKey": "key"})
+        result = self.invoke("lookup", attempt_dir="attempt", submission_key="key")
+        self.assertTrue(result["found"], result)
+        self.assertEqual((result["external_job_id"], result["job_state"], result["state_reason"]),
+                         ("dlc-new", "failed", "WorkerFailed"))
+
+    def test_triage_live_and_dry_run_via_adapter(self):
+        self.enable_sdk()
+        result = self.invoke("triage", external_job_id="dlc-existing", max_events=3, max_lines=7, container="worker")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["job_id"], "dlc-existing")
+        self.assertEqual(result["triage"]["pods"][0]["PodId"], "pod-1")
+        self.assertIn("pod log", result["triage"]["logs"][0]["text"])
+        for event_action in ("get_job_events", "get_pod_events"):
+            event_fields = next(fields[-1] for action, fields, _ in self.calls() if action == event_action)
+            self.assertEqual(event_fields["max_events_num"], 3)
+        logs = next(fields for action, fields, _ in self.calls() if action == "get_pod_logs")
+        self.assertEqual(logs[2], {"pod_uid": "uid-1", "max_lines": 7, "containers": "worker"})
+        before = self.calls()
+        for job_id, cfg in (("dryrun-run-task", self.config), ("server-dryrun-run-task", self.config),
+                            ("dlc-existing", {**self.config, "dry_run": True})):
+            result = self.invoke("triage", job_id=job_id, config=cfg)
+            self.assertEqual(result["triage"], {"job_id": job_id, "dry_run": True, "pods": [], "events": []})
+        self.assertEqual(self.calls(), before)
+
+    def test_task_overrides_beat_profile_and_explicit_host_configuration(self):
+        host = {**self.config, "profile": "hangzhou-ppu", "agents_file": str(self.base / "missing"),
+                "envs": {"HOST": "kept", "BOTH": "host"}}
+        fields = {"run_id": "run", "task_id": "task", "out_dir": "output", "attempt_dir": "attempt",
+                  "rendered_cmd": "true"}
+
+        def preview(config, **task):
+            result = self.invoke("submit", config=config, **fields, **task)
+            self.assertTrue(result["ok"], result)
+            payload = result["request_preview"]
+            spec = payload["JobSpecs"][0]
+            return payload, (spec["PodCount"], int(spec["ResourceConfig"]["GPU"]),
+                             payload["JobMaxRunningTimeMinutes"], payload["Priority"])
+
+        task = {"nodes": 4, "gpus": 8, "timeout_s": 7200, "priority": 4}
+        all_explicit = list(task)
+        self.assertEqual(preview(host, **task, explicit_fields=all_explicit)[1], (4, 8, 120, 4))
+        self.assertEqual(preview(host, **task)[1], (4, 8, 120, 4))
+        pinned = {**host, "pod_count": 2, "pod_gpu": 12, "job_max_running_time_minutes": 25, "priority": 3}
+        self.assertEqual(preview(pinned, **task)[1], (2, 12, 25, 3))
+        self.assertEqual(preview(pinned, **task, explicit_fields=all_explicit)[1], (4, 8, 120, 4))
+        payload, values = preview(pinned, **task, explicit_fields=all_explicit, backend_overrides={
+            "pod_count": 5, "pod_gpu": 4, "job_max_running_time_minutes": 15,
+            "priority": 9, "envs": {"TASK": "added", "BOTH": "task"},
+        })
+        self.assertEqual(values, (5, 4, 15, 9))
+        self.assertEqual(payload["Envs"], {"HOST": "kept", "TASK": "added", "BOTH": "task"})
+        self.assertEqual(preview(host, nodes=1, gpus=0, timeout_s=61, priority=100,
+                                 explicit_fields=["priority"])[1], (1, 16, 2, 6))
+        for task in ({"nodes": True}, {"gpus": -1}, {"timeout_s": 0}, {"priority": "4"},
+                     {"explicit_fields": ["nodes", 4]}, {"backend_overrides": []},
+                     {"backend_overrides": {"priority": 10}}, {"backend_overrides": {"envs": {"TASK": False}}},
+                     {"backend_overrides": {"pod_count": 0}}):
+            with self.subTest(task=task):
+                self.assertFalse(self.invoke("submit", config=host, **fields, **task)["ok"])
+
+    def test_from_job_live_and_offline_apply_the_same_explicit_overrides(self):
+        cfg = {**self.config, "profile": "hz", "from_job": "dlc-source",
+               "agents_file": str(self.base / "missing"), "envs": {"HOST": "kept"},
+               "with_all_mounts": True, "extra_ro_mounts": [{"DataSourceId": "extra", "MountPath": "/extra"}]}
+        task = {"run_id": "run", "task_id": "task", "out_dir": "output", "attempt_dir": "attempt",
+                "rendered_cmd": "echo task", "nodes": 4, "gpus": 8, "timeout_s": 7200,
+                "backend_overrides": {"pod_gpu": 6, "envs": {"TASK": "kept"}}}
+        offline = self.invoke("submit", config=cfg, **task)
+        self.assertTrue(offline["ok"], offline)
+        self.assertEqual(offline["request_preview"]["Settings"]["Tags"]["CloneFromJobID"], "dlc-source")
+        self.enable_sdk(job={"DisplayName": "source-name", "Envs": {"CLONED": "kept"}, "JobMaxRunningTimeMinutes": 240,
+                             "Settings": {"Tags": {"SubmissionKey": "source-key", "Keep": "tag"}},
+                             "DataSources": [{"DataSourceId": "source", "MountPath": "/source"}],
+                             "JobSpecs": [{"Type": "Worker", "Image": "source-image", "PodCount": 2,
+                                           "ResourceConfig": {"GPU": "2", "SharedMemory": "42Gi"}}]})
+        live = self.invoke("submit", config={**cfg, **self.config, "server_dry_run": True}, **task)
+        self.assertTrue(live["ok"], live)
+        payload = live["request_preview"]
+        self.assertEqual(payload["JobSpecs"][0]["PodCount"], 4)
+        self.assertEqual(payload["JobSpecs"][0]["Image"], cfg["image"])
+        self.assertEqual(payload["JobSpecs"][0]["ResourceConfig"]["GPU"], "6")
+        self.assertEqual(payload["JobSpecs"][0]["ResourceConfig"]["SharedMemory"], "42Gi")
+        self.assertEqual(payload["JobMaxRunningTimeMinutes"], 120)
+        self.assertEqual(payload["Envs"], {"HOST": "kept", "CLONED": "kept", "TASK": "kept"})
+        self.assertEqual(payload["DataSources"], [{"DataSourceId": "source", "MountPath": "/source"},
+                                                  {"DataSourceId": "extra", "MountPath": "/extra"}])
+        self.assertEqual(payload["Settings"]["Tags"],
+                         {"CloneFromJobID": "dlc-source", "Keep": "tag", "RunId": "run", "TaskId": "task"})
+        self.assertTrue(payload["DisplayName"].startswith("co-dlc-run-task-"))
+        self.assertIn("echo task", payload["UserCommand"])
+        self.assertEqual([action for action, _, _ in self.calls()], ["get_job", "create_job"])
+
+    def test_offline_submit_can_use_an_injected_template_sdk(self):
+        template = Mock(secrets=["opaque-fixture-secret"])
+        template.get.return_value = {"UserCommand": "echo opaque-fixture-secret",
+                                     "Settings": {"EnableRDMA": True}}
+        cfg = {**self.config, "from_job": "dlc-source"}
+        request = self.request("submit", config=cfg, run_id="run", task_id="task",
+                               out_dir="output", attempt_dir="attempt")
+        unused_factory = Mock(side_effect=AssertionError("offline submit loaded SDK"))
+        result = submit(request, unused_factory, template_sdk=template)
+        self.assertEqual(result["request_preview"]["Settings"]["Tags"]["CloneFromJobID"], "dlc-source")
+        self.assertIn("[REDACTED]", result["request_preview"]["UserCommand"])
+        self.assertNotIn("opaque-fixture-secret", result["request_preview"]["UserCommand"])
+        unused_factory.assert_not_called()
+        template.get.assert_called_once_with("dlc-source", need_detail=True)
+
+    def test_probe_managed_job_union_and_cluster_capacity(self):
+        self.enable_sdk(job_details={"local": {"Status": "Running"},
+                                     "foreign": {"Status": "Queuing"}, "finished": {"Status": "Succeeded"}})
+        gpu_ids = [4, 8, 9]
+        local = {"task_id": "task", "external_job_id": "local", "gpu_ids": [4]}
+        config = {**self.config, "max_concurrent_jobs": 9, "pod_gpu": 16, "max_queued_jobs": 1}
+        result = self.invoke("probe", config=config, gpu_ids=gpu_ids, active_attempts=[local],
+                             max_concurrent_jobs=2, all_managed_job_ids=["local", "foreign", "foreign", "finished"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["cluster_capacity"], {
+            "free_pods": None, "max_pods_per_job": 1, "pod_gpu": 16, "capacity_source": "max_concurrent_jobs",
+            "total_gpus": None, "free_gpus": None, "total_pods": None,
+            "node_gpu_histogram": {}, "active_managed_jobs": 2, "queued_managed_jobs": 1,
+        })
+        self.assertEqual([gpu["external_busy"] for gpu in result["gpus"]], [False, True, True])
+        self.assertTrue(all(gpu["utilization_pct"] is None for gpu in result["gpus"]))
+        self.assertEqual([fields for name, fields, _ in self.calls() if name == "get_job"],
+                         ["local", "foreign", "finished"])
+
+        sdk = Mock()
+        studio = Mock()
+        studio.list_nodes.return_value = hangzhou_nodes()
+        request = self.request("probe", config=config, max_concurrent_jobs=2)
+        result = probe(request, lambda: sdk, studio)
+        self.assertEqual(result["cluster_capacity"], {
+            "free_pods": 3, "max_pods_per_job": 3, "pod_gpu": 16, "capacity_source": "nodes",
+            "total_gpus": 688, "free_gpus": 66, "total_pods": 43,
+            "node_gpu_histogram": {"16": 3, "10": 1, "6": 1, "2": 1, "0": 37},
+            "active_managed_jobs": 0, "queued_managed_jobs": 0,
+        })
+        self.assertEqual(len(result["gpus"]), request["max_concurrent_jobs"])
+        self.assertEqual([gpu["external_busy"] for gpu in result["gpus"]], [False, False])
+
+        studio.list_nodes.return_value = []
+        studio.list_quotas.return_value = [{"QuotaDetails": {
+            "NodeStatistics": {"EmptyNodeNum": 2}, "ActualMinQuota": {"GPU": "688.75"},
+            "AllocatedQuota": {"GPU": "622.25"},
+        }}]
+        result = probe(request, lambda: sdk, studio)
+        self.assertEqual(result["cluster_capacity"], {
+            "free_pods": 2, "max_pods_per_job": 2, "pod_gpu": 16, "capacity_source": "quotas",
+            "total_gpus": 688, "free_gpus": 66, "total_pods": 43,
+            "node_gpu_histogram": {}, "active_managed_jobs": 0, "queued_managed_jobs": 0,
+        })
+
+        studio.list_quotas.return_value[0]["QuotaDetails"]["ActualMinQuota"]["GPU"] = "nan"
+        capacity = probe(request, lambda: sdk, studio)["cluster_capacity"]
+        self.assertEqual(capacity["capacity_source"], "quotas")
+        self.assertEqual(capacity["free_pods"], 2)
+        for key in ("total_gpus", "free_gpus", "total_pods"):
+            self.assertIsNone(capacity[key])
+
+        request["config"]["quota_total_pods"] = 5
+        sdk.jobs.return_value = [{"JobId": "occupied", "PodCount": 2}]
+        self.assertEqual(probe(request, lambda: sdk)["cluster_capacity"], {
+            "free_pods": 3, "max_pods_per_job": 3, "pod_gpu": 16, "capacity_source": "quota_total_pods",
+            "total_gpus": 80, "free_gpus": 48, "total_pods": 5,
+            "node_gpu_histogram": {}, "active_managed_jobs": 0, "queued_managed_jobs": 0,
+        })
+        sdk.jobs.return_value = [{"JobId": "occupied"}]
+        capacity = probe(request, lambda: sdk)["cluster_capacity"]
+        self.assertEqual(capacity["capacity_source"], "quota_total_pods")
+        self.assertEqual(capacity["total_gpus"], 80)
+        self.assertEqual(capacity["total_pods"], 5)
+        self.assertIsNone(capacity["free_gpus"])
+
+    def test_probe_falls_back_to_failed_rank_and_rank_zero_logs_when_sdk_logs_are_empty(self):
+        self.enable_sdk(empty_logs=True, job={"Status": "Failed", "PodCount": 3})
+        attempt = self.root / "attempt"
+        attempt.mkdir()
+        (attempt / "run.rank-0.log").write_text("rank zero fallback")
+        (attempt / "run.rank-1.log").write_text("unrelated rank")
+        (attempt / "run.rank-2.log").write_text("failed worker fallback")
+        (attempt / "done.rank-2.json").write_text('{"exit_code":2}')
+        item = {"task_id": "task", "external_job_id": "dlc-existing", "attempt_dir": "attempt"}
+        result = self.invoke("probe", active_attempts=[item])
+        self.assertIn("failed worker fallback", result["attempts"]["task"]["log_tail"])
+        (attempt / "run.rank-2.log").write_text("")
+        result = self.invoke("probe", active_attempts=[item])
+        self.assertIn("rank zero fallback", result["attempts"]["task"]["log_tail"])
+
     def test_submit_dry_run_and_probe_local_state(self):
         result = self.invoke("submit", **self.submission())
         self.assertTrue(result["ok"], result)
@@ -341,13 +613,13 @@ class AdapterTest(unittest.TestCase):
                                                       "done_markers_present": False, "log_tail": ""}})
         self.assertEqual(result["existing_done_tasks"], [])
         self.assertEqual(result["gpus"], [
-            {"index": 4, "memory_total_mb": 0, "memory_used_mb": 0, "utilization_pct": 0,
+            {"index": 4, "memory_total_mb": 0, "memory_used_mb": 0, "utilization_pct": None,
              "external_pids": [], "external_busy": False},
-            {"index": 8, "memory_total_mb": 0, "memory_used_mb": 0, "utilization_pct": 0,
+            {"index": 8, "memory_total_mb": 0, "memory_used_mb": 0, "utilization_pct": None,
              "external_pids": [], "external_busy": True},
         ])
         for gpu in result["gpus"]:
-            for key in ("index", "memory_total_mb", "memory_used_mb", "utilization_pct"):
+            for key in ("index", "memory_total_mb", "memory_used_mb"):
                 self.assertIs(type(gpu[key]), int)
                 self.assertGreaterEqual(gpu[key], 0)
             self.assertIs(type(gpu["external_busy"]), bool)
@@ -422,7 +694,8 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(create["JobSpecs"][0]["ResourceConfig"],
                          {"CPU": "176", "GPU": "16", "Memory": "1600Gi", "SharedMemory": "1600Gi"})
         self.assertEqual(create["Settings"], {"Driver": "2.0.0", "EnableRDMA": True,
-                                              "OversoldType": "ForbiddenQuotaOverSold"})
+                                              "OversoldType": "ForbiddenQuotaOverSold",
+                                              "Tags": {"RunId": "run", "TaskId": "task"}})
         self.assertEqual(create["DataSources"], [{"DataSourceId": "mount", "MountPath": "/data"}])
         self.assertEqual(create["UserVpc"]["ExtendedCIDRs"], ["10.0.0.0/8"])
 
@@ -992,6 +1265,31 @@ class AdapterTest(unittest.TestCase):
                         self.assertTrue((local / "retain").exists())
                         self.assertFalse((local / "nested/skip.tmp").exists())
 
+    def test_auto_gateway_transfer_fails_over_after_connection_refusal(self):
+        self.enable_gateway()
+        ssh = self.base / "ssh"
+        ssh.write_text(ssh.read_text().replace("command = shlex", """
+if sys.argv[-2] == 'unreachable.invalid':
+    sys.stderr.write('ssh: connect to host unreachable.invalid port 22: Connection refused\\n')
+    sys.exit(255)
+command = shlex"""))
+        agents = self.base / "AGENTS.md"
+        agents.write_text("Hangzhou-Primary: ssh unreachable.invalid\n"
+                          "Hangzhou-8PPU: ssh gateway.invalid\n")
+        config = {**self.config, "profile": "hz", "gateway_ssh_target": "auto", "agents_file": str(agents),
+                  "dry_run": False}
+        source = self.root / "output"
+        source.mkdir()
+        (source / "result.txt").write_text("data")
+        local = self.base / "local"
+        local.mkdir()
+        pulled = self.invoke("pull", config=config, remote_out_dir="output", local_dest_dir=str(local))
+        self.assertTrue(pulled["ok"], pulled)
+        self.assertEqual((local / "result.txt").read_text(), "data")
+        mirrored = self.invoke("mirror", config=config, remote_out_dir="output", remote_mirror_dir="mirror")
+        self.assertTrue(mirrored["ok"], mirrored)
+        self.assertEqual((self.root / "mirror" / "result.txt").read_text(), "data")
+
     def test_protocol_transfer_fields(self):
         source = self.root / "output"
         source.mkdir()
@@ -1144,7 +1442,8 @@ class AdapterTest(unittest.TestCase):
         summary = summarize_node_capacity(nodes, pod_gpu=16)
         self.assertEqual(summary, {
             "total_nodes": 44, "ready_nodes": 43, "unready_nodes": 1, "gpu_empty_nodes": 3,
-            "available_gpu": 66, "available_gpu_exact": 66.5, "pod_gpu": 16, "schedulable_pods": 3,
+            "total_gpu": 688, "available_gpu": 66, "available_gpu_exact": 66.5, "pod_gpu": 16,
+            "total_pods": 43, "schedulable_pods": 3,
             "node_gpu_availability": [{"available_gpu": gpu, "nodes": count}
                                       for gpu, count in ((16, 3), (10, 1), (6, 1), (2, 1), (0, 37))],
         })
@@ -1169,9 +1468,11 @@ class AdapterTest(unittest.TestCase):
         summary = summarize_node_capacity(nodes, pod_gpu=0)
         self.assertEqual(summary["unready_nodes"], 5)
         self.assertEqual(summary["gpu_empty_nodes"], 1)
+        self.assertEqual(summary["total_gpu"], 48)
         self.assertEqual(summary["available_gpu"], 39)
         self.assertEqual(summary["available_gpu_exact"], 39.5)
         self.assertIsNone(summary["pod_gpu"])
+        self.assertIsNone(summary["total_pods"])
         self.assertIsNone(summary["schedulable_pods"])
 
     def test_slot_occupancy_prefers_nodes_and_divides_pod_capacity_into_jobs(self):
@@ -1211,6 +1512,25 @@ class AdapterTest(unittest.TestCase):
                 self.assertEqual(warnings, ["ListNodes failed: timed out"] if isinstance(value, TimeoutError) else [])
                 studio.list_quotas.assert_called_once_with(workspace_id=None, quota_id="quota", verbose=True)
         sdk.jobs.assert_not_called()
+
+    def test_gateway_quota_unavailable_warns_without_exposing_exception_details(self):
+        config = {**self.config, "dry_run": False, "resource_id": "quota", "pod_gpu": 16,
+                  "gateway_ssh_target": "gateway.invalid", "gateway_sdk_paths": ["/remote/sdk"]}
+        secret = "private-value-from-sdk-error"
+        package = "alibabacloud_paistudio20220112"
+        for error, warning in (
+                (ModuleNotFoundError(f"No module named '{package}'\nTraceback: {secret}", name=package),
+                 f"ListQuotas unavailable because the PAIStudio SDK package {package} is missing."),
+                (RuntimeError(f"403 RAMForbidden\nTraceback: {secret}"),
+                 "ListQuotas unavailable. Check PAIStudio SDK availability and quota permissions on the gateway."),
+        ):
+            with self.subTest(error=type(error)):
+                studio = Mock(spec=[], side_effect=error)
+                result = probe(self.request("probe", config=config), Mock(), studio)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["warning"], warning)
+                self.assertEqual(result["cluster_capacity"]["capacity_source"], "max_concurrent_jobs")
+                studio.assert_called_once_with()
 
     def test_quota_headroom_ignores_zero_empty_nodes_for_cpu_only_ancestor_load(self):
         stats = {"EmptyNodeNum": 0, "AllocatedNodeNum": 43, "ActualMinNodeNum": 43}

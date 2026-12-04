@@ -1,12 +1,13 @@
 import errno
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import warnings
 
-from .client import occupied_pods, quota_unavailable
+from .client import PAIStudio, _extract_pod_count, is_missing_sdk_error, occupied_pods, quota_unavailable
 from .common import (LOG_BYTES, absolute_path, failure, integer, map_dlc_status, mount_info,
                      object_value, optional_json, read_tail, redact_secrets, request_secrets,
                      response, sanitize, string_list, string_value, text_value, under_root,
@@ -91,7 +92,26 @@ def _failure_details(job, pod, sdk, job_id, pod_id):
     return lines, errors
 
 
-def probe_attempt(root, item, sdk, dry_run, *, secrets=()):
+def _local_logs(attempt_dir, multi_pod, warnings):
+    ranked = []
+    if multi_pod:
+        for path in attempt_dir.glob("run.rank-*.log"):
+            match = re.fullmatch(r"run\.rank-([0-9]+)\.log", path.name)
+            if match is None:
+                continue
+            rank = int(match[1])
+            done_name = f"done.rank-{match[1]}.json"
+            try:
+                done = optional_json(under_root(attempt_dir, done_name, done_name))
+            except (OSError, ValueError) as error:
+                warnings.append(f"Could not read {done_name}: {error}")
+                done = None
+            failed = isinstance(done, dict) and type(done.get("exit_code")) is int and done["exit_code"] != 0
+            ranked.append((0 if failed else 1 if rank == 0 else 2, rank, path.name))
+    return [name for _, _, name in sorted([*ranked, (1, -1, "run.log")])]
+
+
+def probe_attempt(root, item, sdk, dry_run, *, secrets=(), pod_count=1):
     secrets = sorted(set(secrets) | set(getattr(sdk, "secrets", [])), key=len, reverse=True)
     job_id = item.get("external_job_id") or item.get("job_id")
     status_warnings = []
@@ -125,15 +145,21 @@ def probe_attempt(root, item, sdk, dry_run, *, secrets=()):
         pod_log_empty = not log.strip()
     observation = {}
     if attempt_dir:
-        try:
-            with under_root(attempt_dir, "run.log", "run.log").open("rb") as stream:
-                log_stat = os.fstat(stream.fileno())
-                observation.update(log_size=log_stat.st_size, log_mtime=log_stat.st_mtime)
-                if not log.strip():
-                    log = read_tail(stream)
-        except OSError as error:
-            if error.errno != errno.ENOENT:
-                status_warnings.append(f"Could not read run.log: {error}")
+        multi_pod = (_extract_pod_count(job) or item.get("pod_count") or pod_count) > 1
+        names = ["run.log"] if log.strip() else _local_logs(attempt_dir, multi_pod, status_warnings)
+        for name in names:
+            try:
+                with under_root(attempt_dir, name, name).open("rb") as stream:
+                    log_stat = os.fstat(stream.fileno())
+                    if not log.strip():
+                        log = read_tail(stream)
+                    if not observation or log.strip():
+                        observation.update(log_size=log_stat.st_size, log_mtime=log_stat.st_mtime)
+                    if log.strip():
+                        break
+            except (OSError, ValueError) as error:
+                if not isinstance(error, FileNotFoundError):
+                    status_warnings.append(f"Could not read {name}: {error}")
     with warnings.catch_warnings(record=True) as mapped_warnings:
         warnings.simplefilter("always")
         mapped_status = map_dlc_status(raw_status)
@@ -172,11 +198,12 @@ def probe(request, sdk_factory, studio_factory=None):
     attempts = {}
     probe_warnings = []
     secrets = list(request_secrets(request))
-    for item in request.get("active_attempts", []):
+    active_attempts = request.get("active_attempts", [])
+    for item in active_attempts:
         item = object_value(item, "active_attempts entry")
         task_id = string_value(item.get("task_id"), "task_id")
         try:
-            observation, warning = probe_attempt(root, item, sdk, dry_run, secrets=secrets)
+            observation, warning = probe_attempt(root, item, sdk, dry_run, secrets=secrets, pod_count=config.get("pod_count", 1))
         except Exception as error:
             observation, warning = None, redact_secrets(error)
         if observation is not None:
@@ -187,19 +214,22 @@ def probe(request, sdk_factory, studio_factory=None):
             if markers_present(root, object_value(item, "marker_checks entry"))]
     host = object_value(request.get("host", {}), "host")
     slots = request.get("gpu_ids", host.get("gpu_ids"))
-    if slots is None and request.get("accelerator") == "cpu":
-        slots = []
-    if slots is None:
-        count = request.get("max_concurrent_jobs", config.get("max_concurrent_jobs", 1))
-        slots = range(integer(count, "max_concurrent_jobs"))
-    elif not isinstance(slots, list) or any(type(slot) is not int or slot < 0 for slot in slots):
+    if slots is not None and (
+            not isinstance(slots, list) or any(type(slot) is not int or slot < 0 for slot in slots)):
         raise ValueError("gpu_ids must be a list of non-negative integers")
-    concurrency = integer(request.get("max_concurrent_jobs", config.get("max_concurrent_jobs", len(slots))),
-                          "max_concurrent_jobs")
-    gpus, capacity_warnings = compute_slot_occupancy(
-        slots, request.get("active_attempts", []), attempts, config, max_concurrent_jobs=concurrency,
-        sdk=sdk, studio=studio_factory, dry_run=dry_run)
-    return response(attempts=attempts, existing_done_tasks=done, gpus=gpus,
+    concurrency = request.get("max_concurrent_jobs")
+    if concurrency is None:
+        concurrency = config.get("max_concurrent_jobs")
+    if concurrency is None:
+        concurrency = len(slots) if slots is not None else 1
+    concurrency = integer(concurrency, "max_concurrent_jobs")
+    if slots is None:
+        slots = [] if request.get("accelerator") == "cpu" else range(concurrency)
+    managed_ids = string_list(request.get("all_managed_job_ids", []), "all_managed_job_ids")
+    gpus, capacity_warnings, capacity = _slot_occupancy(
+        slots, active_attempts, attempts, config, max_concurrent_jobs=concurrency,
+        sdk=sdk, studio=studio_factory, dry_run=dry_run, all_managed_job_ids=managed_ids)
+    return response(attempts=attempts, existing_done_tasks=done, gpus=gpus, cluster_capacity=capacity,
                     warning=" | ".join(probe_warnings + capacity_warnings) or None, **info)
 
 
@@ -230,6 +260,7 @@ def summarize_node_capacity(nodes, *, pod_gpu=None):
     count_pods = pod_gpu is not None and pod_gpu > 0
     histogram = {}
     ready_nodes = gpu_empty_nodes = available_gpu = schedulable_pods = 0
+    total_gpu = total_pods = 0
     available_gpu_exact = 0.0
     for node in nodes:
         status = str(node.get("NodeStatus", "")).strip().lower()
@@ -249,11 +280,13 @@ def summarize_node_capacity(nodes, *, pod_gpu=None):
         free_exact = max(0.0, cap - used)
         free_whole = math.floor(free_exact + 1e-9)
         histogram[free_whole] = histogram.get(free_whole, 0) + 1
+        total_gpu += math.floor(cap + 1e-9)
         available_gpu += free_whole
         available_gpu_exact += free_exact
         if cap > 0 and used <= 1e-9:
             gpu_empty_nodes += 1
         if count_pods:
+            total_pods += int((cap + 1e-9) // pod_gpu)
             schedulable_pods += int((free_exact + 1e-9) // pod_gpu)
 
     return {
@@ -261,9 +294,11 @@ def summarize_node_capacity(nodes, *, pod_gpu=None):
         "ready_nodes": ready_nodes,
         "unready_nodes": len(nodes) - ready_nodes,
         "gpu_empty_nodes": gpu_empty_nodes,
+        "total_gpu": total_gpu,
         "available_gpu": available_gpu,
         "available_gpu_exact": round(available_gpu_exact, 3),
         "pod_gpu": int(pod_gpu) if count_pods else None,
+        "total_pods": total_pods if count_pods else None,
         "schedulable_pods": schedulable_pods if count_pods else None,
         "node_gpu_availability": [
             {"available_gpu": gpu, "nodes": count}
@@ -292,12 +327,28 @@ def _quota_headroom(quota, pod_gpu):
             return 0
     if pod_gpu <= 0:
         return None
-    for scope in (details, quota):
+    for actual, allocated in _quota_gpu_counts(quota):
+        return max(0, int((float(actual) - float(allocated)) // pod_gpu))
+    return None
+
+
+def _quota_gpu_counts(quota):
+    for scope in (quota.get("QuotaDetails") or {}, quota):
         actual = _gpu_count(_first_value(scope, "ActualMinQuota", "ActualGpu", "ActualGPU", "Actual"))
         allocated = _gpu_count(_first_value(scope, "AllocatedQuota", "AllocatedGpu", "AllocatedGPU", "Allocated"))
         if actual is not None and allocated is not None:
-            return max(0, int((float(actual) - float(allocated)) // pod_gpu))
-    return None
+            yield actual, allocated
+
+
+def _quota_capacity(quota, pod_gpu):
+    for actual, allocated in _quota_gpu_counts(quota):
+        actual, allocated = _number(actual), _number(allocated)
+        if actual is not None and allocated is not None:
+            total_gpus = max(0, math.floor(actual + 1e-9))
+            free_gpus = math.floor(max(0.0, actual - allocated) + 1e-9)
+            total_pods = int(actual // pod_gpu) if pod_gpu > 0 else None
+            return total_gpus, free_gpus, total_pods
+    return None, None, None
 
 
 def _first_value(mapping, *keys):
@@ -314,49 +365,106 @@ def _is_definitely_not_queued(obs):
     return isinstance(state, str) and (state == "running" or state in TERMINAL_JOB_STATES)
 
 
+def _managed_job_states(active_attempts, observations, all_job_ids, sdk, warnings):
+    known_tasks = set()
+    by_job = {}
+    without_job = []
+    for item in active_attempts:
+        task_id = item.get("task_id")
+        known_tasks.add(task_id)
+        obs = observations.get(task_id)
+        job_id = item.get("external_job_id") or item.get("job_id")
+        if job_id:
+            if job_id not in by_job or by_job[job_id] is None:
+                by_job[job_id] = obs
+        else:
+            without_job.append(obs)
+    without_job.extend(obs for task_id, obs in observations.items() if task_id not in known_tasks)
+    for job_id in dict.fromkeys(all_job_ids):
+        if job_id in by_job:
+            continue
+        by_job[job_id] = None
+        if sdk is not None and not job_id.startswith(("dryrun-", "server-dryrun-")):
+            try:
+                status = map_dlc_status(sdk.get(job_id, need_detail=False).get("Status"))
+                if status is not None:
+                    by_job[job_id] = {"job_state": status[0]}
+            except Exception as error:
+                warnings.append(f"GetJob failed for managed job {job_id}: {error}")
+    return [*by_job.values(), *without_job]
+
+
 def compute_slot_occupancy(slots, active_attempts, attempts_obs, config, *,
                            max_concurrent_jobs, sdk=None, studio=None, dry_run=False):
+    gpus, warnings, _ = _slot_occupancy(slots, active_attempts, attempts_obs, config,
+                                       max_concurrent_jobs=max_concurrent_jobs, sdk=sdk, studio=studio,
+                                       dry_run=dry_run)
+    return gpus, warnings
+
+
+def _quota_probe_warning(method, error, config):
+    if is_missing_sdk_error(error, PAIStudio.PACKAGE):
+        return f"{method} unavailable because the PAIStudio SDK package {PAIStudio.PACKAGE} is missing."
+    if quota_unavailable(error):
+        if config.get("gateway_sdk_paths"):
+            return f"{method} unavailable. Check PAIStudio SDK availability and quota permissions on the gateway."
+        return None
+    return f"{method} failed: {error}"
+
+
+def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
+                    max_concurrent_jobs, sdk=None, studio=None, dry_run=False, all_managed_job_ids=()):
     pods_per_job = integer(config.get("pod_count", 1), "pod_count", 1)
     leased_slots = {slot for item in active_attempts for slot in item.get("gpu_ids", [])
                     if type(slot) is int}
     unleased_slots = [slot for slot in slots if slot not in leased_slots]
-    task_ids = [item.get("task_id") for item in active_attempts]
-    known_tasks = set(task_ids)
-    active_managed = sum(not _is_terminal(attempts_obs.get(task_id)) for task_id in task_ids)
-    active_managed += sum(not _is_terminal(obs) for task_id, obs in attempts_obs.items()
-                          if task_id not in known_tasks)
-    our_queued = sum(not _is_definitely_not_queued(attempts_obs.get(task_id)) for task_id in task_ids)
-    our_queued += sum(not _is_definitely_not_queued(obs) for task_id, obs in attempts_obs.items()
-                      if task_id not in known_tasks)
+    capacity_warnings = []
+    managed = _managed_job_states(active_attempts, attempts_obs, all_managed_job_ids,
+                                  None if dry_run else sdk, capacity_warnings)
+    active_managed = sum(not _is_terminal(obs) for obs in managed)
+    our_queued = sum(not _is_definitely_not_queued(obs) for obs in managed)
     managed_headroom = max(0, max_concurrent_jobs - active_managed)
     quota_headroom = managed_headroom
-    capacity_warnings = []
+    pod_gpu = integer(config.get("pod_gpu") or 0, "pod_gpu")
+    cluster_free_pods = None
+    total_gpus = free_gpus = total_pods = None
+    capacity_source = "max_concurrent_jobs"
+    histogram = {}
     if sdk is not None and not dry_run:
-        cluster_free_pods = None
         if studio is not None and config.get("enable_quota_probe", True) and config.get("resource_id"):
             try:
                 client = studio if hasattr(studio, "list_nodes") or hasattr(studio, "list_quotas") else studio()
-                pod_gpu = config.get("pod_gpu") or 0
                 if pod_gpu > 0 and hasattr(client, "list_nodes"):
                     try:
                         nodes = client.list_nodes(quota_id=config["resource_id"], verbose=True)
                         summary = summarize_node_capacity(nodes, pod_gpu=pod_gpu)
                         if summary is not None:
                             cluster_free_pods = summary["schedulable_pods"]
+                            capacity_source = "nodes"
+                            total_gpus = summary["total_gpu"]
+                            free_gpus = summary["available_gpu"]
+                            total_pods = summary["total_pods"]
+                            histogram = {str(row["available_gpu"]): row["nodes"]
+                                         for row in summary["node_gpu_availability"]}
                     except Exception as error:
-                        if not quota_unavailable(error):
-                            capacity_warnings.append(f"ListNodes failed: {error}")
+                        warning = _quota_probe_warning("ListNodes", error, config)
+                        if warning:
+                            capacity_warnings.append(warning)
                 if cluster_free_pods is None and hasattr(client, "list_quotas"):
                     quotas = client.list_quotas(workspace_id=config.get("workspace_id"),
                                                 quota_id=config["resource_id"], verbose=True)
                     if quotas:
                         cluster_free_pods = _quota_headroom(quotas[0], pod_gpu)
+                        if cluster_free_pods is not None:
+                            capacity_source = "quotas"
+                            total_gpus, free_gpus, total_pods = _quota_capacity(quotas[0], pod_gpu)
             except Exception as error:
-                if not quota_unavailable(error):
-                    capacity_warnings.append(f"ListQuotas failed: {error}")
+                warning = _quota_probe_warning("ListQuotas", error, config)
+                if warning:
+                    capacity_warnings.append(warning)
         if cluster_free_pods is None and config.get("quota_total_pods") is not None:
             total = integer(config["quota_total_pods"], "quota_total_pods")
-            cluster_free_pods = 0
+            capacity_source = "quota_total_pods"
             try:
                 used_pods = occupied_pods(sdk)
             except Exception as error:
@@ -366,13 +474,31 @@ def compute_slot_occupancy(slots, active_attempts, attempts_obs, config, *,
                     capacity_warnings.append("Active DLC job pod count is unknown; assuming 0 free cluster pods")
                 else:
                     cluster_free_pods = max(0, total - used_pods)
-        if cluster_free_pods is not None:
+            total_pods = total
+            if pod_gpu > 0:
+                total_gpus = total * pod_gpu
+                if cluster_free_pods is not None:
+                    free_gpus = cluster_free_pods * pod_gpu
+        if capacity_source != "max_concurrent_jobs":
             limit = config.get("max_queued_jobs")
             limit = max_concurrent_jobs if limit is None else integer(limit, "max_queued_jobs")
-            cluster_free_jobs = cluster_free_pods // pods_per_job
+            cluster_free_jobs = (cluster_free_pods or 0) // pods_per_job
             quota_headroom = cluster_free_jobs + max(0, limit - our_queued)
     additional_free = min(len(unleased_slots), managed_headroom, quota_headroom)
     busy = set(unleased_slots[additional_free:])
-    return [{"index": slot, "memory_total_mb": 0, "memory_used_mb": 0,
-             "utilization_pct": 0, "external_pids": [], "external_busy": slot in busy}
-            for slot in slots], capacity_warnings
+    gpus = [{"index": slot, "memory_total_mb": 0, "memory_used_mb": 0,
+             "utilization_pct": None, "external_pids": [], "external_busy": slot in busy}
+            for slot in slots]
+    capacity = {
+        "free_pods": cluster_free_pods,
+        "total_gpus": total_gpus,
+        "free_gpus": free_gpus,
+        "total_pods": total_pods,
+        "max_pods_per_job": pods_per_job if capacity_source == "max_concurrent_jobs" else cluster_free_pods or 0,
+        "pod_gpu": pod_gpu,
+        "capacity_source": capacity_source,
+        "node_gpu_histogram": histogram,
+        "active_managed_jobs": active_managed,
+        "queued_managed_jobs": our_queued,
+    }
+    return gpus, capacity_warnings, capacity

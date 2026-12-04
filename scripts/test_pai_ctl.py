@@ -1,12 +1,14 @@
 """Operator CLI and gateway subprocess tests."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -161,7 +163,8 @@ class OperatorTest(unittest.TestCase):
                 self.assertIsNone(result["warning"])
                 self.assertEqual(result["node_summary"], {
                     "total_nodes": 44, "ready_nodes": 43, "unready_nodes": 1, "gpu_empty_nodes": 3,
-                    "available_gpu": 66, "available_gpu_exact": 66.5, "pod_gpu": 16, "schedulable_pods": 3,
+                    "total_gpu": 688, "available_gpu": 66, "available_gpu_exact": 66.5, "pod_gpu": 16,
+                    "total_pods": 43, "schedulable_pods": 3,
                 })
                 self.assertEqual(result["node_gpu_availability"], [
                     {"available_gpu": gpu, "nodes": count}
@@ -315,7 +318,10 @@ class OperatorTest(unittest.TestCase):
         agents.write_text("Training Cluster: ssh training.invalid -p 2222\n")
         self.assertEqual(resolve_gateway_from_agents_md("training", agents, profiles_file=overlay),
                          {"gateway_ssh_target": "training.invalid", "gateway_ssh_port": 2222,
-                          "agents_file": str(agents)})
+                          "agents_file": str(agents), "gateway_candidates": [{
+                              "gateway_ssh_target": "training.invalid", "gateway_ssh_port": 2222,
+                              "label": "Training Cluster", "agents_file": str(agents),
+                          }]})
         self.config.write_text(json.dumps({"sdk_paths": self.fixture.config["sdk_paths"],
                                            "work_root": str(self.root)}))
         job_file = self.base / "job.json"
@@ -405,14 +411,16 @@ class OperatorTest(unittest.TestCase):
         child.mkdir(parents=True)
         (child / "AGENTS.md").write_text("Unrelated instructions")
         agents = parent / "AGENTS.md"
-        agents.write_text("hangzhou: ssh -p 1024 operator@gateway.invalid\n"
+        agents.write_text("hangzhou-8ppu: ssh -p 1024 operator@gateway.invalid\n"
                           "Ulanqab: ssh operator@second.invalid -p 2000\n"
                           "上海：ssh sh.invalid\n")
         self.assertEqual(find_agents_md(start_dir=child), child / "AGENTS.md")
-        for profile, host, port in (("hz", "operator@gateway.invalid", 1024),
-                                    ("wlcb", "operator@second.invalid", 2000), ("sh", "sh.invalid", 22)):
-            self.assertEqual(resolve_gateway_from_agents_md(profile, start_dir=child), {
-                "gateway_ssh_target": host, "gateway_ssh_port": port, "agents_file": str(agents),
+        for profile, label, host, port in (("hz", "hangzhou-8ppu", "operator@gateway.invalid", 1024),
+                                           ("wlcb", "Ulanqab", "operator@second.invalid", 2000),
+                                           ("sh", "上海", "sh.invalid", 22)):
+            primary = {"gateway_ssh_target": host, "gateway_ssh_port": port, "agents_file": str(agents)}
+            self.assertEqual(resolve_gateway_from_agents_md(profile, start_dir=child, profiles_file=""), {
+                **primary, "gateway_candidates": [{**primary, "label": label}],
             })
         with mock.patch.dict(os.environ, {"PAI_AGENTS_MD": str(agents)}):
             self.assertEqual(find_agents_md(start_dir=child), agents)
@@ -432,7 +440,11 @@ class OperatorTest(unittest.TestCase):
             self.assertEqual(selected["gateway_sdk_paths"], ["/remote-only-sdk"])
             with self.assertRaisesRegex(ValueError, "--gateway root@<IP>"):
                 operator._prepare_config({"profile": "hz", "agents_file": str(missing)}, "inspect", [])
-        agents.write_text("Hangzhou: ssh -p 65536 host.invalid\n")
+        pinned = operator._prepare_config({"profile": "hz", "gateway_ssh_target": "pinned.invalid",
+                                           "gateway_candidates": selected["gateway_candidates"]}, "inspect", [])
+        self.assertEqual(pinned["gateway_ssh_target"], "pinned.invalid")
+        self.assertNotIn("gateway_candidates", pinned)
+        agents.write_text("Hangzhou-8PPU: ssh -p 65536 host.invalid\n")
         with self.assertRaisesRegex(ValueError, "65535"):
             resolve_gateway_from_agents_md("hz", agents)
 
@@ -552,6 +564,141 @@ class OperatorTest(unittest.TestCase):
                 self.assertEqual(payload["DataSources"], [source])
                 self.assertEqual(payload["UserVpc"], vpc)
                 self.assertIn("echo lingjun", payload["UserCommand"])
+
+    def test_profile_inheritance_across_overlays_resolves_aliases_and_copies_defaults(self):
+        user = self.base / "user-profiles.json"
+        agents = self.base / "AGENTS.md"
+        agents.touch()
+        local = self.base / "aliyun-pai.local.json"
+        user.write_text(json.dumps({
+            "profiles": {
+                "worker": {"extends": "mid-alias", "image": "worker-image", "workspace_id": None,
+                           "gateway_python_candidates": ["/worker/python", "/usr/bin/python3"]},
+                "middle": {"extends": "hz", "workspace_id": "test-workspace", "resource_id": "test-quota",
+                           "gateway_python_candidates": ["/middle/python"],
+                           "user_vpc": {"VpcId": "vpc-parent"},
+                           "default_data_sources": [{"MountPath": "/data"}]},
+            },
+        }))
+        local.write_text(json.dumps({
+            "aliases": {"mid-alias": "middle"},
+            "profiles": {"worker": {"pod_gpu": 8, "gateway_python_candidates": ["/local/python", "/worker/python"]}},
+        }))
+        with mock.patch.object(profiles, "DEFAULT_LOCAL_PROFILES_PATH", user), mock.patch.dict(os.environ):
+            os.environ.pop("PAI_PROFILES_FILE", None)
+            os.environ.pop("PAI_AGENTS_MD", None)
+            loaded, _ = profiles.load_profiles(start_dir=self.base)
+        child = loaded["worker"]
+        self.assertNotIn("extends", child)
+        self.assertEqual(child["workspace_id"], "test-workspace")
+        self.assertEqual(child["resource_id"], "test-quota")
+        self.assertEqual(child["image"], "worker-image")
+        self.assertEqual(child["pod_gpu"], 8)
+        self.assertEqual(child["job_max_running_time_minutes"], 60)
+        self.assertEqual(child["endpoint"], "pai-dlc.cn-hangzhou.aliyuncs.com")
+        self.assertEqual(child["paistudio_endpoint"], "pai.cn-hangzhou.aliyuncs.com")
+        self.assertEqual(child["dsw_endpoint"], "pai-dsw.cn-hangzhou.aliyuncs.com")
+        self.assertEqual(child["gateway_python_candidates"][:4],
+                         ["/local/python", "/worker/python", "/usr/bin/python3", "/middle/python"])
+        self.assertEqual(len(child["gateway_python_candidates"]), len(set(child["gateway_python_candidates"])))
+        child["user_vpc"]["VpcId"] = "edited"
+        child["default_data_sources"][0]["MountPath"] = "/edited"
+        child["default_host_paths"].append("/edited")
+        self.assertEqual(loaded["middle"]["user_vpc"], {"VpcId": "vpc-parent"})
+        self.assertEqual(loaded["middle"]["default_data_sources"], [{"MountPath": "/data"}])
+        self.assertNotIn("/edited", loaded["hangzhou-ppu"]["default_host_paths"])
+
+    def test_inheritance_and_gateway_label_validation(self):
+        overlay = self.base / "profile-errors.json"
+        for entries, error in (
+                ({"a": {"extends": "b"}, "b": {"extends": "a"}}, "cycle.*a -> b -> a"),
+                ({"a": {"extends": "missing"}}, "unknown parent 'missing'"),
+                ({"a": {"agents_md_label": []}}, "agents_md_label.*non-empty"),
+                ({"a": {"agents_md_label": ["valid", 2]}}, "agents_md_label.*string")):
+            with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, error):
+                overlay.write_text(json.dumps({"profiles": entries}))
+                profiles.load_profiles(overlay)
+
+    def test_default_hangzhou_gateway_candidates_are_ordered_and_unique(self):
+        agents = self.base / "AGENTS.md"
+        agents.write_text("OtherRegion: ssh ignored.invalid\n"
+                          "Hangzhou-8PPU: ssh backup.invalid -p 2208\n"
+                          "Hangzhou-8PPU: ssh duplicate.invalid\n"
+                          "Hangzhou-Primary: ssh -p 99999 invalid.invalid\n"
+                          "Hangzhou-Primary: ssh first.invalid\n"
+                          "Hangzhou-Primary: ssh duplicate.invalid -p 22\n"
+                          "Hangzhou-8PPU: ssh duplicate.invalid -p 2222\n")
+        result = resolve_gateway_from_agents_md("hz", agents, profiles_file="")
+        self.assertEqual(result["gateway_ssh_target"], "first.invalid")
+        self.assertEqual(result["gateway_ssh_port"], 22)
+        self.assertEqual(result["gateway_candidates"], [
+            {"gateway_ssh_target": host, "gateway_ssh_port": port, "label": label, "agents_file": str(agents)}
+            for host, port, label in (("first.invalid", 22, "Hangzhou-Primary"),
+                                      ("duplicate.invalid", 22, "Hangzhou-Primary"),
+                                      ("backup.invalid", 2208, "Hangzhou-8PPU"),
+                                      ("duplicate.invalid", 2222, "Hangzhou-8PPU"))
+        ])
+
+    def test_gateway_label_priority_across_agents_files(self):
+        child_dir = self.base / "child"
+        child_dir.mkdir()
+        child = child_dir / "AGENTS.md"
+        parent = self.base / "AGENTS.md"
+        overlay = self.base / "profiles.json"
+        overlay.write_text(json.dumps({"profiles": {"hangzhou-ppu": {
+            "agents_md_label": ["Hangzhou-Serving", "Hangzhou-Secondary", "Hangzhou", "hangzhou"],
+            "off_limits_labels": ["hAnGzHoU-serving"],
+        }}}))
+        child.write_text("杭州：ssh local-label.invalid\n"
+                         "hangzhou-ppu: ssh canonical.invalid\n"
+                         "Hangzhou: ssh generic.invalid\n"
+                         "Hangzhou-Secondary: ssh fallback.invalid -p 2208\n")
+        for content, parent_candidates in (
+                ("Hangzhou-Serving: ssh -p 2202 excluded.invalid\nHangzhou-Secondary: ssh parent.invalid\n", ["parent.invalid"]),
+                ("Hangzhou-Serving: ssh -p 99999 invalid.invalid\n", []),
+                ("", [])):
+            with self.subTest(content=content), mock.patch.dict(os.environ):
+                os.environ.pop("PAI_AGENTS_MD", None)
+                parent.write_text(content)
+                found = resolve_gateway_from_agents_md("hz", start_dir=child_dir, profiles_file=overlay)
+                self.assertEqual((found["gateway_ssh_target"], found["gateway_ssh_port"]), ("fallback.invalid", 2208))
+                candidates = [item["gateway_ssh_target"] for item in found["gateway_candidates"]]
+                self.assertEqual(candidates, ["fallback.invalid", *parent_candidates,
+                                              "generic.invalid", "canonical.invalid", "local-label.invalid"])
+        for content, target in (
+                ("hangzhou: ssh generic.invalid\nhangzhou-ppu: ssh canonical.invalid", "generic.invalid"),
+                ("杭州：ssh local-label.invalid\nhangzhou-ppu: ssh canonical.invalid", "canonical.invalid"),
+                ("杭州：ssh local-label.invalid", "local-label.invalid")):
+            child.write_text(content)
+            self.assertEqual(resolve_gateway_from_agents_md("hz", child, profiles_file=overlay)[
+                "gateway_ssh_target"], target)
+
+    def test_default_overview_includes_custom_profiles_in_overlay_order(self):
+        overlay = self.base / "overview-profiles.json"
+        overlay.write_text(json.dumps({"profiles": {
+            "first": {"extends": "hz"},
+            "hidden": {"extends": "hz", "include_in_overview": False},
+            "second": {"extends": "wlcb", "include_in_overview": True},
+        }}))
+        args = operator.parser().parse_args(["overview", "--profiles-file", str(overlay),
+                                            "--gateway", "fixture.invalid", "--profile", "hz"])
+        with mock.patch.object(operator, "_dispatch", return_value={"ok": True}):
+            overview = operator._load_and_execute(args)
+        self.assertTrue(overview["ok"], overview)
+        self.assertEqual([cluster["profile"] for cluster in overview["clusters"]],
+                         ["hangzhou-ppu", "ulanqab-a100", "shanghai-l20z", "first", "second"])
+
+    def test_submit_from_job_can_dry_run_offline_without_importing_sdk(self):
+        config_path = self.base / "offline.json"
+        config_path.write_text(json.dumps({
+            "work_root": str(self.fixture.root), "workspace_id": "workspace", "resource_id": "resource", "image": "fixture",
+        }))
+        args = operator.parser().parse_args(["submit", "--config", str(config_path), "--profile", "hz", "--dry-run",
+                                            "--from-job", "dlc-source", "--name", "offline", "--cmd", "true"])
+        with mock.patch.object(operator, "DLC", side_effect=AssertionError("offline submit loaded SDK")):
+            result = operator._load_and_execute(args)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["request_preview"]["Settings"]["Tags"]["CloneFromJobID"], "dlc-source")
 
     def test_plan_and_submit_from_job_with_local_command_and_overrides(self):
         self.update_scenario(job={"DisplayName": "reference", "UserCommand": "echo original",
@@ -680,7 +827,7 @@ class OperatorTest(unittest.TestCase):
 
         barrier = Barrier(2, timeout=2)
         agents = self.base / "overview-agents.md"
-        agents.write_text("Hangzhou: ssh healthy.invalid\nUlanqab: ssh -p 1024 failing.invalid\n")
+        agents.write_text("Hangzhou-8PPU: ssh healthy.invalid\nUlanqab: ssh -p 1024 failing.invalid\n")
         args = operator.parser().parse_args(["overview", "--profiles", "hz,wlcb", "--agents-file", str(agents),
                                             "--gateway", "auto", "--include-host", "--include-dsw", "--limit", "3"])
 
@@ -729,7 +876,7 @@ class OperatorTest(unittest.TestCase):
     def test_overview_worker_reuses_active_inventory(self):
         self.update_scenario(inventory={"Running": [{"JobId": "dlc-test", "PodCount": 2,
                                                      "Status": "Running", "RequestGPU": 16}]})
-        result = self.cli("overview", "--profile", "hz", "--limit", "1", "--include-dsw", gateway=True)
+        result = self.cli("overview", "--profiles", "hz", "--limit", "1", "--include-dsw", gateway=True)
         cluster = result["clusters"][0]
         self.assertEqual(cluster["active_pods"], 2)
         self.assertEqual(cluster["active_gpus"], 16)
@@ -738,6 +885,180 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(cluster["active_status_counts"]["Running"], 1)
         statuses = [fields["status"] for action, fields, _ in self.fixture.calls() if action == "list_jobs"]
         self.assertEqual(statuses, ops.expand_statuses("Active"))
+
+
+class GatewayTransportTest(unittest.TestCase):
+    CONFIG = {"gateway_ssh_target": "operator@fixture.invalid", "gateway_ssh_port": 2222}
+    AUTO_CONFIG = {**CONFIG, "gateway_candidates": [CONFIG, {
+        "gateway_ssh_target": "operator@secondary.invalid", "gateway_ssh_port": 2208,
+    }]}
+    TRANSIENT = b"Connection closed by 192.0.2.10 port 22"
+
+    def test_ssh_multiplexing_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            directory = Path(tmp) / "mux"
+            with mock.patch.object(gateway, "Path", return_value=directory) as path_factory:
+                command = gateway.ssh_command(self.CONFIG, "-")
+                path_factory.assert_called_once_with(f"/tmp/pai-gw-{os.geteuid()}")
+            digest = hashlib.sha256(b"operator@fixture.invalid:2222").hexdigest()[:16]
+            self.assertEqual(command[7:-3], ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+                                             "-o", "ControlMaster=auto", "-o", "ControlPersist=120s",
+                                             "-o", f"ControlPath={directory / digest}"])
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(command[-3:], ["--", "operator@fixture.invalid", "python3 -"])
+
+            with mock.patch.dict(os.environ, {"PAI_SSH_MUX": "0"}):
+                disabled = gateway.ssh_command(self.CONFIG, "-")
+            self.assertEqual(disabled[7:-3], command[7:11])
+
+            for override in ("controlMaster=no", "ControlPath=none"):
+                with self.subTest(override=override):
+                    options = [f"-o{override}", "-o", "ControlPersist=42s", "-oServerAliveInterval=9",
+                               "-o", "ServerAliveCountMax=2"]
+                    config = {**self.CONFIG, "gateway_ssh_options": options}
+                    self.assertEqual(gateway.ssh_command(config, "-")[7:-3],
+                                     ["-o", override, "-o", "ControlPersist=42s", "-o", "ServerAliveInterval=9",
+                                      "-o", "ServerAliveCountMax=2"])
+            config = {**self.CONFIG, "gateway_ssh_options": ["-oControlPersist=42s"]}
+            with mock.patch.object(gateway, "Path", return_value=directory):
+                command = gateway.ssh_command(config, "-")
+            self.assertIn("ControlMaster=auto", command)
+            self.assertIn("ControlPersist=42s", command)
+            self.assertNotIn("ControlPersist=120s", command)
+
+    @mock.patch.dict(os.environ, {"PAI_SSH_MUX": "1"})
+    def test_mux_directory_must_be_private_and_owned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "mux"
+            with mock.patch.object(gateway, "Path", return_value=directory):
+                directory.touch()
+                self.assertIsNone(gateway._mux_socket_path(*gateway.gateway_address(self.CONFIG)))
+                directory.unlink()
+                directory.symlink_to(tmp, target_is_directory=True)
+                self.assertIsNone(gateway._mux_socket_path(*gateway.gateway_address(self.CONFIG)))
+                directory.unlink()
+                directory.mkdir(mode=0o700)
+                with mock.patch.object(gateway.os, "geteuid", return_value=directory.stat().st_uid + 1):
+                    self.assertIsNone(gateway._mux_socket_path(*gateway.gateway_address(self.CONFIG)))
+                directory.chmod(0o755)
+                self.assertIsNone(gateway._mux_socket_path(*gateway.gateway_address(self.CONFIG)))
+
+    @mock.patch.object(gateway, "_SSH_RETRY_DELAYS", (0.0, 0.0))
+    def test_sdk_probe_and_lookup_retry_and_reset_stale_socket(self):
+        failed = subprocess.CompletedProcess([], 255, b"", self.TRANSIENT)
+        success = subprocess.CompletedProcess([], 0, b'{"ok":true}', b"")
+        for action, failures in (("probe", 1), ("lookup", 2)):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                socket_path = Path(tmp) / "stale"
+                socket_path.touch()
+                outcomes = [failed, subprocess.TimeoutExpired("ssh", 3)] + [failed] * (failures - 1) + [success]
+                with mock.patch.object(gateway, "_mux_socket_path", return_value=socket_path), \
+                        mock.patch.object(gateway.subprocess, "run", side_effect=outcomes) as run:
+                    self.assertEqual(gateway.run_sdk_subprocess({"action": action, "config": self.CONFIG}),
+                                     {"ok": True})
+                self.assertEqual(run.call_count, failures + 2)
+                self.assertEqual(run.call_args_list[1], mock.call(
+                    ["ssh", "-o", "BatchMode=yes", "-o", f"ControlPath={socket_path}",
+                     "-O", "exit", "--", self.CONFIG["gateway_ssh_target"]],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=False))
+                self.assertFalse(socket_path.exists())
+                self.assertEqual(run.call_args, run.call_args_list[0])
+
+    @mock.patch.dict(os.environ, {"PAI_SSH_MUX": "0"})
+    @mock.patch.object(gateway, "_SSH_RETRY_DELAYS", (0.0, 0.0))
+    def test_sdk_does_not_retry_submits_rejections_or_other_worker_failures(self):
+        cases = [("submit", 255, self.TRANSIENT), ("probe", 1, self.TRANSIENT),
+                 ("probe", 255, b"unexpected error")]
+        cases.extend(("probe", 255, self.TRANSIENT + b"\n" + rejection) for rejection in (
+            b"Permission denied", b"Host key verification failed", b"Authentication failed",
+            b"REMOTE HOST IDENTIFICATION HAS CHANGED"))
+        for action, code, errors in cases:
+            with self.subTest(action=action, code=code, errors=errors), \
+                    mock.patch.object(gateway.subprocess, "run",
+                                      return_value=subprocess.CompletedProcess([], code, b"", errors)) as run:
+                with self.assertRaisesRegex(RuntimeError, f"Worker exited with {code}"):
+                    gateway.run_sdk_subprocess({"action": action, "config": self.CONFIG})
+                run.assert_called_once()
+
+    @mock.patch.dict(os.environ, {"PAI_SSH_MUX": "0"})
+    def test_auto_gateways_fail_over_on_connection_setup_failure(self):
+        cases = (
+            ("probe", gateway.run_sdk_subprocess, None, b""),
+            ("submit", gateway.run_sdk_subprocess, 7,
+             b"ssh: connect to host fixture.invalid port 2222: Connection refused"),
+            ("cancel", gateway.run_sdk_subprocess, None,
+             b"ssh: connect to host fixture.invalid port 2222: Operation timed out"),
+            ("stop", None, None, b"kex_exchange_identification: Connection closed by remote host"),
+        )
+        success = subprocess.CompletedProcess([], 0, b'{"ok":true}', b"")
+        for action, sdk_runner, connect_timeout, stderr in cases:
+            config = {**self.AUTO_CONFIG}
+            if connect_timeout:
+                config["gateway_ssh_options"] = [f"-oConnectTimeout={connect_timeout}"]
+            failed = subprocess.CompletedProcess([], 255, b"", stderr)
+            with self.subTest(action=action), \
+                    mock.patch.object(gateway.subprocess, "run", side_effect=[failed, success]) as run:
+                result = (sdk_runner({"action": action, "config": config}) if sdk_runner
+                          else gateway.run_ctl_gateway(config, action, {}))
+                self.assertEqual(result, {"ok": True})
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([(cmd[-2], cmd[6]) for cmd in commands],
+                                 [("operator@fixture.invalid", "2222"), ("operator@secondary.invalid", "2208")])
+                self.assertEqual([cmd[4] for cmd in commands], [f"ConnectTimeout={connect_timeout or 5}"] * 2)
+                self.assertEqual(run.call_args_list[0].kwargs["input"], run.call_args_list[1].kwargs["input"])
+
+    @mock.patch.dict(os.environ, {"PAI_SSH_MUX": "0"})
+    def test_auto_gateways_do_not_replay_remote_or_ambiguous_failures(self):
+        for outcome, error in (
+                (subprocess.CompletedProcess([], 1, b"", b"kex_exchange_identification: failed"), RuntimeError),
+                (subprocess.CompletedProcess([], 255, b"", b"client_loop: send disconnect: Broken pipe"), RuntimeError),
+                (subprocess.CompletedProcess([], 255, b"", b""), RuntimeError),
+                (subprocess.CompletedProcess([], 255, b"worker output", b"banner exchange: failed"), RuntimeError),
+                (subprocess.TimeoutExpired("ssh", 10), TimeoutError)):
+            with self.subTest(outcome=outcome), \
+                    mock.patch.object(gateway.subprocess, "run", side_effect=[outcome]) as run:
+                with self.assertRaises(error):
+                    gateway.run_ctl_gateway(self.AUTO_CONFIG, "stop", {}, timeout_s=10)
+                run.assert_called_once()
+
+    @mock.patch.dict(os.environ, {"PAI_SSH_MUX": "0"})
+    @mock.patch.object(gateway, "_SSH_RETRY_DELAYS", (0.0, 0.0))
+    def test_ctl_retries_allowlisted_commands_and_limits_attempts(self):
+        failed = subprocess.CompletedProcess([], 255, b"", self.TRANSIENT)
+        success = subprocess.CompletedProcess([], 0, b'{"ok":true}', b"")
+        for command in ("quota", "overview"):
+            with self.subTest(command=command), \
+                    mock.patch.object(gateway.subprocess, "run", side_effect=[failed, success]) as run:
+                self.assertEqual(gateway.run_ctl_gateway(self.CONFIG, command, {}), {"ok": True})
+                self.assertEqual(run.call_count, 2)
+        for command, attempts in (("submit", 1), ("quota", 3)):
+            with self.subTest(command=command), \
+                    mock.patch.object(gateway.subprocess, "run", return_value=failed) as run:
+                with self.assertRaisesRegex(RuntimeError, "Worker exited with 255: Connection closed by"):
+                    gateway.run_ctl_gateway(self.CONFIG, command, {})
+                self.assertEqual(run.call_count, attempts)
+
+    def test_ssh_retries_share_timeout_and_preserve_last_error_when_backoff_does_not_fit(self):
+        now = 0.0
+
+        def attempt(*args, **kwargs):
+            nonlocal now
+            now += 0.4
+            return subprocess.CompletedProcess([], 255, b"", self.TRANSIENT)
+
+        def advance(delay):
+            nonlocal now
+            now += delay
+
+        with mock.patch.object(gateway.subprocess, "run", side_effect=attempt) as run, \
+                mock.patch.object(gateway.time, "monotonic", side_effect=lambda: now), \
+                mock.patch.object(gateway.time, "sleep", side_effect=advance) as sleep:
+            with self.assertRaisesRegex(RuntimeError, "Worker exited with 255: Connection closed by"):
+                gateway._run_request(["ssh"], b"frame", 1.5, retry_ssh=True)
+        self.assertEqual(run.call_count, 2)
+        self.assertAlmostEqual(run.call_args_list[0].kwargs["timeout"], 1.5)
+        self.assertAlmostEqual(run.call_args_list[1].kwargs["timeout"], 0.8)
+        sleep.assert_called_once_with(0.3)
 
 
 class OperationUnitTest(unittest.TestCase):

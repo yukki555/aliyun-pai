@@ -18,11 +18,13 @@ from .common import (absolute_path, failure, map_dlc_status, mount_info, object_
                      redact_secrets, reject_json_constant, response, run_safely, string_list)
 from .gateway import run_ctl_gateway, run_ctl_local
 from .host import probe_host
-from .jobs import RESOURCE_FIELDS, SETTINGS, SOURCE_FIELDS, VPC_FIELDS, reconcile, snapshot_tree, submission_payload, submit
+from .jobs import (RESOURCE_FIELDS, SETTINGS, apply_from_job_template, reconcile, snapshot_tree,
+                   submission_payload, submit)
 from .probe import pod_priority, select_diagnostic_pods, summarize_node_capacity
-from .ops import (_mapped, cluster_snapshot, expand_statuses, list_jobs, parse_env_pairs, parse_since,
+from .ops import (cluster_snapshot, expand_statuses, export_job_template as _template, list_jobs,
+                  parse_env_pairs, parse_since,
                   summarize_job, summarize_pods, summarize_quota_row, template_to_job_request, triage_job)
-from .profiles import PROFILES, canonical_profile, load_profiles, resolve_config, resolve_gateway_from_agents_md
+from .profiles import canonical_profile, load_profiles, resolve_config, resolve_gateway_from_agents_md
 
 
 def _positive(value):
@@ -208,19 +210,9 @@ def _job_file(data):
     return request, {**request.pop("config", {}), **flat, **nested}
 
 
-def _job_request(config, options, *, reference=None, profile_resolved=False):
+def _job_request(config, options, *, template_sdk=None, profile_resolved=False):
     request, file_config = _job_file(options.get("job_file"))
     config = {**config, **file_config}
-    if reference is not None:
-        cloned = template_to_job_request(_template(reference))
-        inherited = cloned.pop("config")
-        tags = {**(inherited.pop("tags", None) or {}), "CloneFromJobID": options["from_job"],
-                **(config.get("tags") or {})}
-        envs = {**(inherited.get("envs") or {}), **(config.get("envs") or {})}
-        overrides = options.get("job_config_overrides", file_config)
-        config = {**config, **inherited, **{key: overrides[key] for key in inherited if key in overrides},
-                  "tags": tags, "envs": envs}
-        request = {**cloned, **request}
     for key, field in _JOB_CONFIG.items():
         if options.get(key) is not None:
             config[field] = options[key]
@@ -240,6 +232,12 @@ def _job_request(config, options, *, reference=None, profile_resolved=False):
             request[key] = options[key]
         elif key not in request and key in config:
             request[key] = config[key]
+    if options.get("from_job"):
+        overrides = {**options.get("job_config_overrides", file_config),
+                     **{field: config[field] for key, field in _JOB_CONFIG.items() if options.get(key) is not None}}
+        request = apply_from_job_template({**request, "config": {**config, "from_job": options["from_job"]}},
+                                          template_sdk, overrides=overrides)
+        config = request.pop("config")
     request.setdefault("run_id", "pai-ctl")
     request.setdefault("task_id", request.get("display_name", "job"))
     if "out_dir" not in request or "attempt_dir" not in request:
@@ -249,36 +247,6 @@ def _job_request(config, options, *, reference=None, profile_resolved=False):
         request.setdefault("out_dir", f".pai-ctl/{slug}/output")
         request.setdefault("attempt_dir", f".pai-ctl/{slug}/attempt")
     return {**request, "config": config}
-
-
-def _select(row, fields):
-    return _mapped(row, {key: key for key in fields})
-
-
-def _template(job):
-    template = _select(job, ("Accessibility", "WorkspaceId", "ResourceId", "DisplayName", "Description",
-                             "JobType", "UserCommand", "Priority", "JobMaxRunningTimeMinutes",
-                             "SchedulingStrategy", "SuccessPolicy", "Envs", "DataSources"))
-    if "JobSpecs" in job:
-        template["JobSpecs"] = []
-        for spec in job["JobSpecs"]:
-            clean = _select(spec, ("Type", "Image", "PodCount", "EcsSpec", "RestartPolicy"))
-            if "ResourceConfig" in spec:
-                clean["ResourceConfig"] = _select(spec["ResourceConfig"], ("GPU", "CPU", "Memory", "SharedMemory", "GPUType"))
-            template["JobSpecs"].append(clean)
-    if isinstance(job.get("Settings"), dict):
-        template["Settings"] = _select(job["Settings"], SETTINGS.values())
-    sources = [_select(source, SOURCE_FIELDS) for source in template.pop("DataSources", [])]
-    sources = [source for source in sources if source]
-    if sources:
-        template["DataSources"] = sources
-    if isinstance(job.get("UserVpc"), dict):
-        vpc = _select(job["UserVpc"], (*VPC_FIELDS, "ExtendedCidrs"))
-        if "ExtendedCidrs" in vpc:
-            extended_cidrs = vpc.pop("ExtendedCidrs")
-            vpc.setdefault("ExtendedCIDRs", extended_cidrs)
-        template["UserVpc"] = vpc
-    return template
 
 
 def _dsw_summary(instance):
@@ -402,13 +370,13 @@ def _dlc_command(sdk, command, options):
 
 def execute(config, command, options, *, profile_resolved=False):
     if command in ("plan", "submit"):
-        reference, secrets = None, ()
+        template_sdk = None
         if options.get("from_job"):
             effective = config if profile_resolved else resolve_config(config)
-            sdk = DLC(effective, sdk_paths(effective))
-            reference = sdk.get(options["from_job"], need_detail=True)
-            secrets = sdk.secrets
-        request = _job_request(config, options, reference=reference, profile_resolved=profile_resolved)
+            dry_run = (options.get("dry_run") or effective.get("dry_run")) and not options.get("server_dry_run")
+            if command == "plan" or not dry_run or sdk_paths(effective):
+                template_sdk = DLC(effective, sdk_paths(effective))
+        request = _job_request(config, options, template_sdk=template_sdk, profile_resolved=profile_resolved)
         config = request["config"]
         if command == "plan":
             def plan():
@@ -418,7 +386,7 @@ def execute(config, command, options, *, profile_resolved=False):
             result = run_safely(request, plan)
         else:
             result = run_safely(request, lambda: submit(request, lambda: DLC(config, sdk_paths(config))))
-        return redact_response(result, secrets)
+        return redact_response(result, getattr(template_sdk, "secrets", ()))
 
     if not profile_resolved:
         config = resolve_config(config)
@@ -480,16 +448,17 @@ _JOB_ID_COMMANDS = frozenset({"inspect", "events", "logs", "stop", "wait", "tria
 _RPC_TIMEOUT = 30.0
 
 
-def _prepare_config(config, command, paths, *, profile_set=None):
+def _prepare_config(config, command, paths, *, profile_set=None, offline=False):
     config = dict(config)
     if profile_set is None:
-        profile_set = load_profiles(profiles_file=config.get("profiles_file"))
+        profile_set = load_profiles(profiles_file=config.get("profiles_file"), start_dir=config.get("workspace_dir"),
+                                    agents_file=config.get("agents_file"))
     profiles, aliases = profile_set
     profile = config.get("profile")
     name = canonical_profile(profile, aliases) if profile is not None else None
     transport = {**profiles.get(name, {}), **config}
     gateway = transport.get("gateway_ssh_target")
-    needs_sdk = command in _SDK_COMMANDS
+    needs_sdk = command in _SDK_COMMANDS and not offline
     needs_gateway = False
     if not gateway and profile and not transport.get("sdk_paths"):
         if command == "host":
@@ -498,18 +467,24 @@ def _prepare_config(config, command, paths, *, profile_set=None):
             installed_sdk = importlib.util.find_spec(DLC.PACKAGE)
             path_sdk = paths and importlib.machinery.PathFinder.find_spec(DLC.PACKAGE, paths)
             needs_gateway = not (installed_sdk or path_sdk)
+    detected = None
     if gateway == "auto" or needs_gateway:
         if not profile:
             raise ValueError("--gateway auto requires a PAI profile")
         detected = resolve_gateway_from_agents_md(profile, agents_file=transport.get("agents_file"),
                                                   profile_set=profile_set)
         if detected:
-            config.update({key: value for key, value in detected.items()
-                           if key != "gateway_ssh_port" or transport.get(key) is None})
+            config["gateway_ssh_target"] = detected["gateway_ssh_target"]
+            config["agents_file"] = detected["agents_file"]
+            if transport.get("gateway_ssh_port") is None:
+                config["gateway_ssh_port"] = detected["gateway_ssh_port"]
         elif needs_sdk or gateway == "auto":
             raise ValueError(f"No AGENTS.md gateway entry for {name}. "
                              "Supply --gateway root@<IP> or --agents-file with a matching SSH entry.")
     config = resolve_config(config, profile_set=profile_set)
+    config.pop("gateway_candidates", None)
+    if detected:
+        config["gateway_candidates"] = detected["gateway_candidates"]
     if paths:
         key = "gateway_sdk_paths" if config.get("gateway_ssh_target") else "sdk_paths"
         config[key] = paths
@@ -561,11 +536,17 @@ def _wait(config, options, timeout):
 
 
 def _overview(config, options, paths, timeout):
-    profile_set = load_profiles(profiles_file=config.get("profiles_file"))
-    _, aliases = profile_set
+    profile_set = load_profiles(profiles_file=config.get("profiles_file"), start_dir=config.get("workspace_dir"),
+                                    agents_file=config.get("agents_file"))
+    defaults, aliases = profile_set
     names = options.get("profiles")
-    names = names.split(",") if names is not None else ([config["profile"]] if config.get("profile") else PROFILES)
+    if names is None:
+        names = [name for name, profile in defaults.items() if profile.get("include_in_overview") is not False]
+    else:
+        names = names.split(",")
     profiles = {canonical_profile(name, aliases): name for name in names}
+    if not profiles:
+        return failure("No PAI profiles are enabled for overview", clusters=[])
 
     def cluster(profile):
         provenance = {"profile": profile, "gateway": None}
@@ -626,7 +607,8 @@ def _load_and_execute(args):
     config.update(cli_config)
     if command == "overview":
         return run_safely(config, lambda: _overview(config, options, paths, timeout))
-    config = _prepare_config(config, command, paths)
+    offline = command == "submit" and (options.get("dry_run") or config.get("dry_run")) and not options.get("server_dry_run")
+    config = _prepare_config(config, command, paths, offline=offline)
 
     def operation():
         if command == "wait":

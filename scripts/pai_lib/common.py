@@ -7,7 +7,7 @@ import stat
 import warnings
 
 TRANSFER_ACTIONS = {"pull", "sync", "mirror", "relay_pull", "relay_push"}
-ACTIONS = TRANSFER_ACTIONS | {"preflight", "probe", "submit", "cancel"}
+ACTIONS = TRANSFER_ACTIONS | {"preflight", "probe", "submit", "server_dry_run", "cancel", "lookup", "triage"}
 INTENT = "SUBMISSION_INTENT.json"
 LOG_BYTES = 16384
 ACTIVE_DLC_STATUSES = ("Running", "Queuing", "Creating", "Initializing", "Dequeuing")

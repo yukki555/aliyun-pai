@@ -13,8 +13,9 @@ import tempfile
 
 from .client import validate_sdk_payload
 from .common import (INTENT, STATUSES, absolute_path, integer, normalized_fields,
-                     object_value, optional_json, response, sanitize, string_list, string_value,
+                     object_value, optional_json, redact_response, response, sanitize, string_list, string_value,
                      text_value, under_root, validate_config)
+from .profiles import resolve_config
 from .transfer import file_location, pack_tree, tree_at, unpack_tree
 
 
@@ -301,7 +302,57 @@ def _resolved_job_id(existing):
     return None
 
 
-def submit(request, sdk_factory):
+_LOOKUP_TAGS = {"submission_key": "SubmissionKey", "attempt_id": "AttemptId",
+                "task_id": "TaskId", "run_id": "RunId"}
+_LOOKUP_TAG_KEYS = tuple(tag.lower() for tag in _LOOKUP_TAGS.values())
+
+
+def _lookup_identity(request):
+    return {tag: string_value(request[key], key) for key, tag in _LOOKUP_TAGS.items()
+            if request.get(key) is not None}
+
+
+def apply_from_job_template(request, sdk=None, *, overrides=(), inherit_display_name=True):
+    from .ops import export_job_template, template_to_job_request
+
+    config = dict(request["config"])
+    source = string_value(config.pop("from_job"), "from_job")
+    cloned = template_to_job_request(export_job_template(sdk.get(source, need_detail=True))) if sdk is not None else {}
+    inherited = cloned.pop("config", {})
+    if not inherit_display_name:
+        cloned.pop("display_name", None)
+    inherited_tags = inherited.pop("tags", None) or {}
+    tags = {key: value for key, value in inherited_tags.items()
+            if key.replace("_", "").lower() not in _LOOKUP_TAG_KEYS}
+    tags.update(CloneFromJobID=source)
+    for key, defaults in (("tags", tags), ("envs", inherited.pop("envs", None) or {})):
+        if config.get(key) is not None:
+            defaults.update(_string_mapping(config[key], key))
+        if defaults or sdk is not None:
+            config[key] = defaults
+    config.update({key: value for key, value in inherited.items() if key not in overrides})
+    return {**cloned, **request, "config": resolve_config(config, profile_resolved=True)}
+
+
+def submit(request, sdk_factory, *, template_sdk=None):
+    config = request["config"]
+    if config.get("from_job") is not None:
+        if template_sdk is None and not config.get("dry_run"):
+            template_sdk = sdk_factory()
+            sdk_factory = lambda: template_sdk
+        overrides = request.get("_template_override_fields", config)
+        request = apply_from_job_template(request, template_sdk, overrides=overrides, inherit_display_name=False)
+        config = request["config"]
+    if request.get("protocol_version") == "1":
+        supplied_tags = config.get("tags")
+        supplied_tags = _string_mapping(supplied_tags, "tags") if supplied_tags is not None else {}
+        lookup_tags = _lookup_identity(request)
+        managed_keys = normalized_fields(lookup_tags)
+        tags = {key: value for key, value in supplied_tags.items()
+                if key.replace("_", "").lower() not in managed_keys}
+        tags.update(lookup_tags)
+        config = {**config, "tags": tags}
+        request = {**request, "config": config}
     # Validate and construct the same payload for all three modes.
     payload, intent = submission_payload(request)
     name = payload["DisplayName"]
@@ -309,12 +360,13 @@ def submit(request, sdk_factory):
     suffix = f"{request['run_id']}-{request['task_id']}"
     if config.get("dry_run"):
         validate_sdk_payload(config, payload)
-        return response(job_id=f"dryrun-{suffix}", dry_run=True, request_preview=payload)
+        return redact_response(response(job_id=f"dryrun-{suffix}", dry_run=True, request_preview=payload),
+                               getattr(template_sdk, "secrets", ()))
     if config.get("server_dry_run"):
         sdk = sdk_factory()
         result = sdk.create(payload, dry_run=True)
-        return response(job_id=f"server-dryrun-{suffix}", dry_run=True, server_dry_run=True,
-                        request_preview=payload, server_response=sanitize(result, getattr(sdk, "secrets", [])))
+        return redact_response(response(job_id=f"server-dryrun-{suffix}", dry_run=True, server_dry_run=True,
+                                        request_preview=payload, server_response=result), getattr(sdk, "secrets", ()))
 
     intent.parent.mkdir(parents=True, exist_ok=True)
     with _submission_lock(intent) as lock:
@@ -417,7 +469,76 @@ def _submit_live(payload, intent, sdk_factory, lock):
                                       if warnings else {}))
 
 
-def reconcile(display_name, intent_path, sdk):
+def reconcile(request, sdk, legacy_sdk=None):
+    if legacy_sdk is not None:
+        return _reconcile_intent(request, sdk, legacy_sdk)
+
+    identity = normalized_fields(_lookup_identity(request))
+    if sdk is None:
+        return response(found=False, external_job_id=None, job_state=None, state_reason=None, raw_status=None)
+    job_id = request.get("external_job_id") or request.get("job_id")
+    job = None
+    metadata = {}
+    if job_id is not None:
+        job_id = string_value(job_id, "job_id")
+    elif request.get("attempt_dir"):
+        root = request.get("work_root")
+        attempt = request["attempt_dir"]
+        directory = under_root(absolute_path(root, "work_root"), attempt, "attempt_dir") if root else (
+            absolute_path(attempt, "attempt_dir"))
+        path = under_root(directory, INTENT, INTENT)
+        existing = optional_json(path)
+        if existing is not None:
+            existing = object_value(existing, "intent")
+            name = request.get("display_name", existing.get("display_name"))
+            result = _reconcile_intent(name, path, sdk)
+            job_id = result["job_id"]
+            metadata = {"display_name": result["display_name"], "job_id": job_id}
+            # Preserve the existing intent's exclusion and concurrency checks.
+            identity = {}
+    if not job_id and identity:
+        job = _job_with_tags(sdk, identity)
+        job_id = job["JobId"] if job else None
+    if job_id and job is None:
+        job = sdk.get(job_id, need_detail=True)
+    job = job or {}
+    status = job.get("Status")
+    mapped = STATUSES.get(str(status).strip().lower())
+    return response(found=job_id is not None, external_job_id=job_id, job_state=mapped[0] if mapped else None,
+                    state_reason=job.get("ReasonMessage") or job.get("ReasonCode"), raw_status=status, **metadata)
+
+
+def _job_with_tags(sdk, identity):
+    matches = {}
+    best = 0
+    for job in sdk.jobs(show_own=False, start_time="1970-01-01T00:00:00Z"):
+        if not isinstance(job, dict) or not job.get("JobId"):
+            continue
+        settings = job.get("Settings")
+        tags = job.get("Tags") or (settings.get("Tags") if isinstance(settings, dict) else None)
+        if isinstance(tags, dict) and isinstance(tags.get("Tag"), list):
+            tags = tags["Tag"]
+        if isinstance(tags, list):
+            tags = {tag["Key"]: tag.get("Value") for tag in tags if isinstance(tag, dict)
+                    and isinstance(tag.get("Key"), str)}
+        if not isinstance(tags, dict):
+            continue
+        tags = normalized_fields(tags)
+        common = identity.keys() & tags.keys()
+        if not common or any(tags[key] != identity[key] for key in common):
+            continue
+        score = sum(1 << index for index, key in enumerate(reversed(_LOOKUP_TAG_KEYS)) if key in common)
+        if score > best:
+            matches.clear()
+            best = score
+        if score == best:
+            matches[job["JobId"]] = job
+    if len(matches) > 1:
+        raise ValueError("Multiple DLC jobs match the lookup tags")
+    return next(iter(matches.values()), None)
+
+
+def _reconcile_intent(display_name, intent_path, sdk):
     name = string_value(display_name, "display_name")
     path = absolute_path(str(intent_path), "intent_path")
     path.parent.mkdir(parents=True, exist_ok=True)
