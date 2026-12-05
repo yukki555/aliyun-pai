@@ -178,6 +178,40 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(node_calls, [[{"quota_id": "resource", "verbose": True,
                                         "page_number": 1, "page_size": 100}, [False, 1]]] * 4)
 
+    def test_quota_reports_queue_head_and_blocking_in_both_formats(self):
+        scenario_file = self.fixture.scenario_file
+        scenario = json.loads(scenario_file.read_text())
+        scenario["nodes"] = fixtures.hangzhou_nodes()
+        self.config.write_text(json.dumps({**json.loads(self.config.read_text()), "pod_gpu": 16}))
+        for pods, blocked in ((4, True), (3, False)):
+            with self.subTest(pods=pods):
+                scenario["inventory"]["Queuing"] = [
+                    {"JobId": "external-head", "Status": "Queuing", "ResourceId": "resource",
+                     "PodCount": pods, "Priority": 5},
+                ]
+                scenario_file.write_text(json.dumps(scenario))
+                result = self.cli("quota", gateway=blocked)
+                self.assertEqual(result["node_summary"]["schedulable_pods"], 3)
+                queue = result["queue_status"]
+                self.assertEqual(queue["queued_jobs_total"], 1)
+                self.assertEqual(queue["external_queued_jobs"], 1)
+                self.assertEqual(queue["queue_head_job_id"], "external-head")
+                self.assertEqual(queue["queue_head_pods"], pods)
+                self.assertIs(queue["queue_head_blocked"], blocked)
+                table = self.cli("quota", mode="table", gateway=blocked)
+                self.assertIn("node summary\t", table)
+                self.assertIn("node_gpu_availability", table)
+                self.assertIn(f"queue status\nqueued_jobs_total\t1\nexternal_queued_jobs\t1", table)
+                self.assertIn(f"queue_head_blocked\t{json.dumps(blocked)}", table)
+                self.assertIn("queue_head_job_id\texternal-head", table)
+                self.assertIn(f"queue_head_pods\t{pods}", table)
+                if blocked:
+                    self.assertIn("3 physical pods idle", queue["queue_warning"])
+                    self.assertIn(f"queue_warning\t{queue['queue_warning']}", table)
+                else:
+                    self.assertIsNone(queue["queue_warning"])
+                    self.assertNotIn("queue_warning", table)
+
     def test_quota_keeps_quota_warnings_when_node_probe_is_unavailable(self):
         scenario_file = self.fixture.scenario_file
         scenario = json.loads(scenario_file.read_text())

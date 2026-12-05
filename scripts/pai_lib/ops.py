@@ -8,7 +8,8 @@ from .client import _extract_pod_count
 from .common import ACTIVE_DLC_STATUSES, ALL_DLC_STATUSES, object_value, redact_response, response
 from .host import probe_host
 from .jobs import RESOURCE_FIELDS, SETTINGS, SOURCE_FIELDS, VPC_FIELDS
-from .probe import _gpu_count, _number, select_diagnostic_pods
+from .probe import (_gpu_count, _number, _quota_headroom, analyze_quota_queue, list_quota_queue,
+                    select_diagnostic_pods)
 
 
 def expand_statuses(raw):
@@ -89,6 +90,15 @@ def summarize_quota_row(quota):
         "EmptyNodes": _first(quota.get("EmptyNodes"), nodes.get("EmptyNodeNum")),
         "AllocatedNodes": _first(quota.get("AllocatedNodes"), nodes.get("AllocatedNodeNum")),
     }
+
+
+def quota_queue_status(sdk, config, quotas, node_summary):
+    free_pods = node_summary.get("schedulable_pods")
+    pod_gpu = _number(config.get("pod_gpu")) or 0
+    if free_pods is None and quotas:
+        free_pods = _quota_headroom(quotas[0], pod_gpu)
+    return analyze_quota_queue(list_quota_queue(sdk), resource_id=config.get("resource_id"),
+                               physical_free_pods=free_pods, our_priority=config.get("priority"))
 
 
 _JOB_FIELDS = {

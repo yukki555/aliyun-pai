@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import errno
 import fcntl
 import io
@@ -26,7 +27,8 @@ from pai_lib.client import DLC, PAIStudio, _extract_pod_count, credential_spec, 
 from pai_lib.common import INTENT, map_dlc_status, redact_secrets, run_safely
 from pai_lib.gateway import build_bundle_bytes, ssh_command
 from pai_lib.jobs import _submission_lock, reconcile, submit, wrapped_command, write_json_exclusive
-from pai_lib.probe import _quota_headroom, compute_slot_occupancy, preflight, probe, summarize_node_capacity
+from pai_lib.probe import (_quota_headroom, analyze_quota_queue, compute_slot_occupancy, preflight, probe,
+                           probe_attempt, summarize_node_capacity)
 from pai_lib.transfer import (TRANSFER_END, TRANSFER_END_TYPE, directory_at,
                               install_transfer, install_tree, unpack_tree)
 
@@ -524,10 +526,14 @@ class AdapterTest(unittest.TestCase):
         result = self.invoke("probe", config=config, gpu_ids=gpu_ids, active_attempts=[local],
                              max_concurrent_jobs=2, all_managed_job_ids=["local", "foreign", "foreign", "finished"])
         self.assertTrue(result["ok"], result)
+        clear_queue = {"queue_head_blocked": False, "queue_head_job_id": None, "queue_head_pods": None,
+                       "queue_head_priority": None, "queue_head_created_at": None, "queue_warning": None,
+                       "external_queued_jobs": 0, "external_queued_pods": 0}
         self.assertEqual(result["cluster_capacity"], {
             "free_pods": None, "max_pods_per_job": 1, "pod_gpu": 16, "capacity_source": "max_concurrent_jobs",
             "total_gpus": None, "free_gpus": None, "total_pods": None,
             "node_gpu_histogram": {}, "active_managed_jobs": 2, "queued_managed_jobs": 1,
+            "physical_free_pods": None, "effective_free_pods": None, "queue_headroom_jobs": None, **clear_queue,
         })
         self.assertEqual([gpu["external_busy"] for gpu in result["gpus"]], [False, True, True])
         self.assertTrue(all(gpu["utilization_pct"] is None for gpu in result["gpus"]))
@@ -535,6 +541,7 @@ class AdapterTest(unittest.TestCase):
                          ["local", "foreign", "finished"])
 
         sdk = Mock()
+        sdk.jobs.return_value = []
         studio = Mock()
         studio.list_nodes.return_value = hangzhou_nodes()
         request = self.request("probe", config=config, max_concurrent_jobs=2)
@@ -544,6 +551,7 @@ class AdapterTest(unittest.TestCase):
             "total_gpus": 688, "free_gpus": 66, "total_pods": 43,
             "node_gpu_histogram": {"16": 3, "10": 1, "6": 1, "2": 1, "0": 37},
             "active_managed_jobs": 0, "queued_managed_jobs": 0,
+            "physical_free_pods": 3, "effective_free_pods": 3, "queue_headroom_jobs": 1, **clear_queue,
         })
         self.assertEqual(len(result["gpus"]), request["max_concurrent_jobs"])
         self.assertEqual([gpu["external_busy"] for gpu in result["gpus"]], [False, False])
@@ -558,6 +566,7 @@ class AdapterTest(unittest.TestCase):
             "free_pods": 2, "max_pods_per_job": 2, "pod_gpu": 16, "capacity_source": "quotas",
             "total_gpus": 688, "free_gpus": 66, "total_pods": 43,
             "node_gpu_histogram": {}, "active_managed_jobs": 0, "queued_managed_jobs": 0,
+            "physical_free_pods": 2, "effective_free_pods": 2, "queue_headroom_jobs": 1, **clear_queue,
         })
 
         studio.list_quotas.return_value[0]["QuotaDetails"]["ActualMinQuota"]["GPU"] = "nan"
@@ -573,6 +582,7 @@ class AdapterTest(unittest.TestCase):
             "free_pods": 3, "max_pods_per_job": 3, "pod_gpu": 16, "capacity_source": "quota_total_pods",
             "total_gpus": 80, "free_gpus": 48, "total_pods": 5,
             "node_gpu_histogram": {}, "active_managed_jobs": 0, "queued_managed_jobs": 0,
+            "physical_free_pods": 3, "effective_free_pods": 3, "queue_headroom_jobs": 1, **clear_queue,
         })
         sdk.jobs.return_value = [{"JobId": "occupied"}]
         capacity = probe(request, lambda: sdk)["cluster_capacity"]
@@ -595,6 +605,81 @@ class AdapterTest(unittest.TestCase):
         (attempt / "run.rank-2.log").write_text("")
         result = self.invoke("probe", active_attempts=[item])
         self.assertIn("rank zero fallback", result["attempts"]["task"]["log_tail"])
+
+    def test_probe_keeps_sdk_log_tail_with_rank_zero_file_metadata(self):
+        sdk = Mock(secrets=())
+        sdk.get.return_value = {"Status": "Running", "PodCount": 2, "Pods": [{"PodId": "master-0"}]}
+        sdk.logs.return_value = "SDK log"
+        attempt = self.root / "attempt"
+        attempt.mkdir()
+        (attempt / "run.rank-0.log").write_text("local log")
+        observation, warning = probe_attempt(
+            self.root, {"job_id": "job", "attempt_dir": "attempt"}, sdk, False)
+        self.assertIsNone(warning)
+        self.assertEqual(observation["log_tail"], "SDK log")
+        self.assertEqual(observation["log_size"], len("local log"))
+
+    def test_probe_combines_fresh_telemetry_and_bounded_file_progress(self):
+        sdk = Mock(secrets=())
+        started = "2026-12-05T04:01:29Z"
+        now = datetime(2026, 12, 5, 4, 2, tzinfo=timezone.utc).timestamp()
+        sdk.get.return_value = {"Status": "Running", "GmtRunningTime": started}
+        attempt = self.root / "attempt"
+        output = self.root / "output"
+        nested = output / "checkpoints"
+        for path in (attempt, output, nested):
+            path.mkdir()
+        metrics = output / "metrics.jsonl"
+        metrics.write_bytes(b"12345")
+        os.utime(metrics, (now, now + 0.1256))
+        for n in range(66):
+            path = nested / str(n)
+            path.write_bytes(b"abc")
+            os.utime(path, (now, now))
+        (output / "outside").symlink_to(self.base)
+        external_metrics = self.base / "external_metrics.jsonl"
+        external_metrics.write_bytes(b"99")
+        os.utime(external_metrics, (now, now))
+        telemetry = attempt / "telemetry.json"
+        item = {"job_id": "job", "out_dir": str(output), "attempt_dir": "attempt",
+                "progress_paths": ["metrics.jsonl", str(nested), str(external_metrics), "missing", "outside"]}
+        sample = {"ts": now - 300, "gpu_utilization_pct": 58.5, "gpu_memory_used_mb": 65536,
+                  "storage_write_bytes": 4096}
+        file_bytes = 5 + 64 * 3 + 2
+        for contents, fresh in (
+            (json.dumps(sample), True),
+            (json.dumps({**sample, "ts": now - 301}), False),
+            (json.dumps({**sample, "ts": float("inf")}), False),
+            (json.dumps({**sample, "ts": str(now)}), False),
+            ("{broken", False),
+            (None, False),
+        ):
+            with self.subTest(contents=contents):
+                if contents is None:
+                    telemetry.unlink()
+                else:
+                    telemetry.write_text(contents)
+                obs, _ = probe_attempt(self.root, item, sdk, False, now=now)
+                self.assertEqual(obs["running_started_at"], now - 31)
+                self.assertEqual(obs["progress_mtime"], round(now + 0.1256, 3))
+                self.assertEqual(obs["progress_bytes"], file_bytes + (4096 if fresh else 0))
+                self.assertEqual(obs.get("telemetry_at"), sample["ts"] if fresh else None)
+                self.assertEqual(obs.get("gpu_utilization_pct"), 58.5 if fresh else None)
+                self.assertEqual(obs.get("gpu_memory_used_mb"), 65536 if fresh else None)
+
+        telemetry.write_text(json.dumps({**sample, "ts": now - 301, "gpu_memory_used_mb": -1,
+                                        "gpu_utilization_pct": float("nan")}))
+        sdk.get.return_value["Status"] = "Queuing"
+        obs, _ = probe_attempt(self.root, {"job_id": "job", "attempt_dir": "attempt", "out_dir": str(attempt)},
+                               sdk, False, now=now, telemetry_max_age_s=302)
+        self.assertEqual(obs["telemetry_at"], now - 301)
+        self.assertEqual(obs["progress_bytes"], 4096)
+        for field in ("running_started_at", "progress_mtime", "gpu_utilization_pct", "gpu_memory_used_mb"):
+            self.assertNotIn(field, obs)
+        sdk.get.return_value.update(Status="Running", GmtRunningTime="invalid")
+        obs, _ = probe_attempt(self.root, {"job_id": "legacy"}, sdk, False, now=now)
+        self.assertNotIn("running_started_at", obs)
+        self.assertNotIn("progress_bytes", obs)
 
     def test_submit_dry_run_and_probe_local_state(self):
         result = self.invoke("submit", **self.submission())
@@ -647,7 +732,7 @@ class AdapterTest(unittest.TestCase):
         ppu = self.root / "setup 'ppu'.sh"
         ppu.write_text('test "$1" = cuda || return 9\ntest -z "$UNSET_FIXTURE" || return 10\n')
         request = self.request("submit", accelerator="ppu",
-                               config={**self.config, "ppu_envsetup": str(ppu)},
+                               config={**self.config, "ppu_envsetup": str(ppu), "telemetry_interval_s": 0},
                                **self.submission(setup_cmd='test "$UMD_PLATFORM_TYPE" = 1',
                                                  task_env={"FIXTURE": "value ; ' literal"}))
         request["rendered_cmd"] = 'printf "%s\\n" "$FIXTURE"; exit 7'
@@ -1169,14 +1254,16 @@ class AdapterTest(unittest.TestCase):
         (self.root / "attempt").mkdir()
         (self.root / "output").mkdir()
         (self.root / "attempt/done.json").write_text('{"exit_code":17}')
-        (self.root / "output/finished").touch()
+        marker = self.root / "output/finished"
+        marker.touch()
         item = {"external_job_id": "dlc-existing", "attempt_dir": "attempt", "out_dir": "output",
                 "done_markers": ["finished"], "task_id": "task"}
         result = self.invoke("probe", active_attempts=[item], gpu_ids=[2, 9], marker_checks=[item])
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["attempts"], {
             "task": {"job_state": "failed", "exit_code": 17, "log_tail": "pod log\n[REDACTED]",
-                     "done_markers_present": True},
+                     "done_markers_present": True, "progress_bytes": 0,
+                     "progress_mtime": round(marker.stat().st_mtime, 3)},
         })
         self.assertEqual(result["existing_done_tasks"], ["task"])
         self.assertEqual([(gpu["index"], gpu["external_busy"]) for gpu in result["gpus"]],
@@ -1374,6 +1461,145 @@ command = shlex"""))
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads((attempt_dir / "done.rank-1.json").read_text()), {"exit_code": 0})
 
+    def test_wrapped_command_samples_telemetry_without_affecting_output_or_exit(self):
+        for accelerator, code in (("gpu", 0), ("ppu", 19)):
+            with self.subTest(accelerator=accelerator):
+                output = self.root / f"{accelerator} output"
+                attempt = self.root / f"{accelerator} attempt"
+                bin_dir = self.base / f"{accelerator} bin"
+                bin_dir.mkdir()
+                smi = bin_dir / ("ppu-smi" if accelerator == "ppu" else "nvidia-smi")
+                smi.write_text(
+                    "#!/bin/sh\n"
+                    'case "$1" in --query-ppu=*) echo "99, 99999, 99999"; exit 1;; esac\n'
+                    'printf "37, 4096, 8192\\n51.5, 6144, 8192\\n[N/A], [N/A], [N/A]\\n"\n'
+                    'echo "smi diagnostic" >&2\n')
+                smi.chmod(0o755)
+                config = {**self.config, "telemetry_interval_s": 1}
+                env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "RANK": "3"}
+                if accelerator == "ppu":
+                    setup = self.base / "ppu setup"
+                    setup.write_text(f'test "$1" = cuda && export PATH={shlex.quote(str(bin_dir))}:"$PATH"\n')
+                    config["ppu_envsetup"] = str(setup)
+                    env["PATH"] = os.environ["PATH"]
+                script = ('while [ ! -f "$DISPATCH_ATTEMPT_DIR/telemetry.json" ]; do sleep 0.05; done\n'
+                          f'printf "training output\\n"\nexit {code}')
+                request = self.request("submit", config=config, accelerator=accelerator, rendered_cmd=script)
+                started = monotonic()
+                result = subprocess.run(shlex.split(wrapped_command(request, output, attempt)),
+                                        env=env, capture_output=True, timeout=5)
+                self.assertLess(monotonic() - started, 4)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, b"training output\n")
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual((attempt / "run.log").read_bytes(), b"training output\n")
+                self.assertEqual(json.loads((attempt / "done.json").read_text()), {"exit_code": code})
+                sample = json.loads((attempt / "telemetry.json").read_text())
+                self.assertEqual(sample["source"], "pod_smi")
+                self.assertGreater(sample["ts"], 0)
+                self.assertEqual(sample["gpu_utilization_pct"], 51.5)
+                self.assertEqual(sample["gpu_utilization_avg_pct"], 44.25)
+                self.assertEqual(sample["gpu_memory_used_mb"], 6144)
+                self.assertEqual(sample["gpu_memory_total_mb"], 8192)
+                self.assertEqual(sample["device_count"], 2)
+                if Path("/proc").is_dir():
+                    self.assertGreaterEqual(sample["storage_write_bytes"], 0)
+                else:
+                    self.assertIsNone(sample["storage_write_bytes"])
+                self.assertEqual(list(attempt.glob("telemetry.json.tmp.*")), [])
+
+    def test_wrapped_command_stops_initial_wait_and_skips_disabled_or_nonzero_rank(self):
+        for label, interval, pods, rank, script in (
+            ("quick", 60, 1, "0", "exit 17"),
+            ("disabled", 0, 1, "0", 'sleep 1.2; exit 17'),
+            ("worker", 1, 2, "1", 'sleep 1.2; exit 17'),
+        ):
+            with self.subTest(label=label):
+                config = {**self.config, "telemetry_interval_s": interval, "pod_count": pods}
+                request = self.request("submit", config=config, rendered_cmd=script)
+                attempt = self.root / label
+                command = wrapped_command(request, self.root / "output", attempt)
+                if interval == 0:
+                    self.assertNotIn("telemetry.json", command)
+                result = subprocess.run(shlex.split(command), capture_output=True, timeout=3,
+                                        env={"PATH": os.environ["PATH"], "NODE_RANK": rank})
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertFalse((attempt / "telemetry.json").exists())
+        request["config"]["telemetry_interval_s"] = -1
+        with self.assertRaisesRegex(ValueError, "telemetry_interval_s must be an integer >= 0"):
+            wrapped_command(request, self.root / "output", attempt)
+
+    def test_analyze_quota_queue_respects_scope_priority_fifo_and_age(self):
+        now = datetime(2026, 12, 5, 4, 2, tzinfo=timezone.utc).timestamp()
+        old = "2026-12-05T03:57:00Z"
+        new = "2026-12-05T04:01:29Z"
+        jobs = [
+            {"JobId": "other", "Status": "Queuing", "ResourceId": "different", "Priority": 9},
+            {"JobId": "ours", "Status": "Pending", "ResourceId": "quota", "Priority": 8, "PodCount": 3},
+            {"JobId": "low", "Status": "Queuing", "Priority": 2, "PodCount": 9, "GmtCreateTime": old},
+            {"JobId": "later", "Status": "Creating", "Priority": 3, "PodCount": 2, "GmtCreateTime": new},
+            {"JobId": "tie", "Status": "Queuing", "Priority": 3, "GmtCreateTime": old},
+            {"JobId": "head", "Status": "Dequeuing", "Priority": 3, "JobSpecs": [{"PodCount": 4}],
+             "GmtCreateTime": old},
+            {"JobId": "running", "Status": "Running", "Priority": 9},
+        ]
+        info = analyze_quota_queue(jobs, resource_id="quota", managed_job_ids={"ours"},
+                                   physical_free_pods=3, our_priority=3, now=now - 1)
+        self.assertEqual(info, {
+            "queued_jobs_total": 5, "external_queued_jobs": 4, "external_queued_pods": 16,
+            "queue_head_blocked": True, "queue_head_job_id": "head", "queue_head_pods": 4,
+            "queue_head_priority": 3, "queue_head_created_at": old,
+            "queue_warning": "Quota queue HoL-blocked by head (4 pods, priority 3, queued since "
+                             "2026-12-05T03:57:00Z); 3 physical pods idle",
+        })
+        for free, priority, timestamp, blocked in ((3, 4, now - 1, False), (4, 3, now - 1, False),
+                                                   (4, 4, now, True), (0, 4, now, False)):
+            with self.subTest(free=free, priority=priority, timestamp=timestamp):
+                result = analyze_quota_queue([jobs[5]], physical_free_pods=free,
+                                             our_priority=priority, now=timestamp)
+                self.assertIs(result["queue_head_blocked"], blocked)
+                self.assertEqual(result["queue_warning"] is not None, blocked)
+        self.assertFalse(analyze_quota_queue([])["queue_head_blocked"])
+
+    def test_probe_queue_blocking_preserves_physical_capacity_and_queue_budget(self):
+        sdk = Mock(secrets=())
+        sdk.get.return_value = {"Status": "Queuing"}
+        studio = Mock(list_nodes=Mock(return_value=hangzhou_nodes()))
+        job = {"JobId": "external", "Status": "Queuing", "PodCount": 4, "ResourceId": "resource"}
+        active = {"task_id": "ours", "job_id": "managed", "gpu_ids": [0]}
+        config = {**self.config, "dry_run": False, "pod_gpu": 16, "max_queued_jobs": 2}
+        request = self.request("probe", config=config, max_concurrent_jobs=4, active_attempts=[active])
+        for mode in ("blocked", "clear", "disabled", "error", "fallback", "dry_run"):
+            with self.subTest(mode=mode):
+                sdk.jobs.reset_mock()
+                sdk.jobs.return_value = [job, {**job, "JobId": "managed"}] if mode == "blocked" else [
+                    {**job, "JobId": "managed"}]
+                sdk.jobs.side_effect = RuntimeError("unavailable") if mode == "error" else None
+                request["config"]["enable_queue_probe"] = mode != "disabled"
+                request["config"]["dry_run"] = mode == "dry_run"
+                result = probe(request, lambda: sdk, None if mode == "fallback" else studio)
+                capacity = result["cluster_capacity"]
+                if mode in ("disabled", "fallback", "dry_run"):
+                    sdk.jobs.assert_not_called()
+                else:
+                    sdk.jobs.assert_called_once_with(
+                        status="Queuing", show_own=False, start_time="1970-01-01T00:00:00Z")
+                blocked = mode == "blocked"
+                self.assertIs(capacity["queue_head_blocked"], blocked)
+                physical = None if mode in ("fallback", "dry_run") else 3
+                self.assertEqual(capacity["physical_free_pods"], physical)
+                self.assertEqual(capacity["free_pods"], 0 if blocked else physical)
+                self.assertEqual(capacity["effective_free_pods"], capacity["free_pods"])
+                self.assertEqual(capacity["queue_headroom_jobs"], None if physical is None else 1)
+                self.assertEqual([gpu["external_busy"] for gpu in result["gpus"]],
+                                 [False, False, blocked, blocked])
+                if blocked:
+                    self.assertEqual(capacity["external_queued_jobs"], 1)
+                    self.assertEqual(capacity["queue_head_job_id"], "external")
+                    self.assertIn(capacity["queue_warning"], result["warning"])
+                if mode == "error":
+                    self.assertIn("ListJobs quota queue probe failed: unavailable", result["warning"])
+
     def test_capacity_headroom_and_queue_budget(self):
         statuses = []
         inventory = {
@@ -1385,6 +1611,8 @@ command = shlex"""))
         }
         def jobs(**kwargs):
             self.assertFalse(kwargs["show_own"])
+            if kwargs.get("start_time"):
+                return []
             statuses.append(kwargs["status"])
             return inventory[kwargs["status"]]
         sdk = SimpleNamespace(jobs=jobs)
@@ -1432,7 +1660,8 @@ command = shlex"""))
                 self.assertEqual([slot["external_busy"] for slot in slots], busy)
                 self.assertEqual(warnings, [])
                 if studio is not None:
-                    sdk.jobs.assert_not_called()
+                    sdk.jobs.assert_called_once_with(
+                        status="Queuing", show_own=False, start_time="1970-01-01T00:00:00Z")
         with self.assertRaisesRegex(ValueError, "pod_count must be an integer >= 1"):
             compute_slot_occupancy([0, 1], [], {}, {**config, "pod_count": 0},
                                    max_concurrent_jobs=2, sdk=sdk)
@@ -1477,6 +1706,7 @@ command = shlex"""))
 
     def test_slot_occupancy_prefers_nodes_and_divides_pod_capacity_into_jobs(self):
         sdk, studio = Mock(), Mock()
+        sdk.jobs.return_value = []
         studio.list_quotas.return_value = [{"QuotaDetails": {"NodeStatistics": {"EmptyNodeNum": 0}}}]
         config = {"resource_id": "quota", "pod_count": 2, "max_queued_jobs": 0}
         for pod_gpu, nodes, free_jobs in ((16, hangzhou_nodes(), 1), (8, hangzhou_nodes(), 3),
@@ -1492,10 +1722,12 @@ command = shlex"""))
                 self.assertEqual(warnings, [])
                 studio.list_nodes.assert_called_once_with(quota_id="quota", verbose=True)
                 studio.list_quotas.assert_not_called()
-        sdk.jobs.assert_not_called()
+        self.assertEqual(sdk.jobs.call_args_list, [
+            call(status="Queuing", show_own=False, start_time="1970-01-01T00:00:00Z")] * 3)
 
     def test_slot_occupancy_falls_back_when_node_data_is_unavailable(self):
         sdk = Mock()
+        sdk.jobs.return_value = []
         config = {"resource_id": "quota", "pod_gpu": 16, "pod_count": 2, "max_queued_jobs": 0}
         for value in (RuntimeError("403 RAMForbidden"), ImportError("stripped SDK"),
                       TimeoutError("timed out"), [], Mock(), [{}, None]):
@@ -1511,7 +1743,8 @@ command = shlex"""))
                 self.assertEqual([slot["external_busy"] for slot in slots], [False, True])
                 self.assertEqual(warnings, ["ListNodes failed: timed out"] if isinstance(value, TimeoutError) else [])
                 studio.list_quotas.assert_called_once_with(workspace_id=None, quota_id="quota", verbose=True)
-        sdk.jobs.assert_not_called()
+        self.assertEqual(sdk.jobs.call_args_list, [
+            call(status="Queuing", show_own=False, start_time="1970-01-01T00:00:00Z")] * 6)
 
     def test_gateway_quota_unavailable_warns_without_exposing_exception_details(self):
         config = {**self.config, "dry_run": False, "resource_id": "quota", "pod_gpu": 16,
@@ -1583,7 +1816,7 @@ command = shlex"""))
         inventory = {"Running": [{"JobId": "a"}, {"JobId": "b"}, {"JobId": "a"}],
                      "Queuing": [{"JobId": "a"}, {"JobId": "c", "PodCount": 1}]}
         details = {"a": {"JobSpecs": [{"PodCount": 2}]}, "b": {"PodCount": 3}}
-        sdk.jobs.side_effect = lambda *, show_own, status: inventory.get(status, [])
+        sdk.jobs.side_effect = lambda *, show_own, status, start_time=None: inventory.get(status, [])
         sdk.get.side_effect = lambda job_id, *, need_detail: details[job_id]
         for probe_capacity in (False, True):
             with self.subTest(probe_capacity=probe_capacity):
@@ -1679,7 +1912,8 @@ command = shlex"""))
                     self.assertIsNone(occupied_pods(sdk))
                 for budget in (0, 1):
                     slots, warnings = compute_slot_occupancy(
-                        [0, 1], [], {}, {"quota_total_pods": 4, "max_queued_jobs": budget},
+                        [0, 1], [], {}, {"quota_total_pods": 4, "max_queued_jobs": budget,
+                                         "enable_queue_probe": False},
                         max_concurrent_jobs=2, sdk=sdk)
                     self.assertEqual([slot["external_busy"] for slot in slots], [budget == 0, True])
                     self.assertEqual(len(warnings), 1)

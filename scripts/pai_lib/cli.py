@@ -22,7 +22,7 @@ from .jobs import (RESOURCE_FIELDS, SETTINGS, apply_from_job_template, reconcile
                    submission_payload, submit)
 from .probe import pod_priority, select_diagnostic_pods, summarize_node_capacity
 from .ops import (cluster_snapshot, expand_statuses, export_job_template as _template, list_jobs,
-                  parse_env_pairs, parse_since,
+                  parse_env_pairs, parse_since, quota_queue_status,
                   summarize_job, summarize_pods, summarize_quota_row, template_to_job_request, triage_job)
 from .profiles import canonical_profile, load_profiles, resolve_config, resolve_gateway_from_agents_md
 
@@ -297,14 +297,22 @@ def _quota(config, paths, *, active_pods=_PROBE_OCCUPANCY):
             if not quota_unavailable(error):
                 warning = " | ".join(filter(None, (warning, f"ListNodes failed: {error}")))
     pods = active_pods
+    queue_fields = {}
     if pods is _PROBE_OCCUPANCY:
         dlc = DLC(config, paths)
         secrets.extend(dlc.secrets)
         pods = occupied_pods(dlc)
+        if config.get("enable_queue_probe", True):
+            try:
+                queue = quota_queue_status(dlc, config, quotas, node_fields.get("node_summary", {}))
+                if queue["queued_jobs_total"]:
+                    queue_fields["queue_status"] = queue
+            except Exception as error:
+                warning = " | ".join(filter(None, (warning, f"ListJobs quota queue probe failed: {error}")))
     if pods is None:
         warning = " | ".join(filter(None, (warning, "Active DLC job pod count is unknown")))
     return redact_response(response(quotas=quotas, quota_summary=[summarize_quota_row(row) for row in quotas],
-                                    occupied_pods=pods, warning=warning, **node_fields), secrets)
+                                    occupied_pods=pods, warning=warning, **node_fields, **queue_fields), secrets)
 
 
 def _dlc_command(sdk, command, options):
@@ -733,6 +741,8 @@ def _table(result, command=None, full=False):
             lines.extend(_event_lines(label.replace("_", " "), value))
         elif label in ("job_summary", "summary") and isinstance(value, dict):
             lines.extend(_kv_lines(value))
+        elif label == "queue_status":
+            lines.extend(["", "queue status", *_kv_lines(value)])
         elif label == "diagnostics":
             lines.extend(["", "diagnostics", _table(value, "triage")])
         elif isinstance(value, list) and value and all(isinstance(row, dict) for row in value):

@@ -1,14 +1,19 @@
+from datetime import datetime, timezone
 import errno
+from itertools import islice
 import math
 import os
+from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 import warnings
 
 from .client import PAIStudio, _extract_pod_count, is_missing_sdk_error, occupied_pods, quota_unavailable
-from .common import (LOG_BYTES, absolute_path, failure, integer, map_dlc_status, mount_info,
+from .common import (LOG_BYTES, STATUSES, absolute_path, failure, integer, map_dlc_status, mount_info,
                      object_value, optional_json, read_tail, redact_secrets, request_secrets,
                      response, sanitize, string_list, string_value, text_value, under_root,
                      validate_config)
@@ -111,7 +116,92 @@ def _local_logs(attempt_dir, multi_pod, warnings):
     return [name for _, _, name in sorted([*ranked, (1, -1, "run.log")])]
 
 
-def probe_attempt(root, item, sdk, dry_run, *, secrets=(), pod_count=1):
+def _iso_epoch(value):
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except (OSError, OverflowError, ValueError):
+            pass
+    return None
+
+
+def _telemetry_number(value):
+    if type(value) in (int, float) and _number(value) is not None:
+        return value
+    return None
+
+
+def _read_telemetry(attempt_dir, observation, max_age, now):
+    try:
+        sample = optional_json(under_root(attempt_dir, "telemetry.json", "telemetry.json"))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    ts = _telemetry_number(sample.get("ts")) if isinstance(sample, dict) else None
+    if ts is None or now - ts > max_age:
+        return None
+    observation["telemetry_at"] = float(ts)
+    for key, convert in (("gpu_utilization_pct", float), ("gpu_memory_used_mb", int)):
+        value = _telemetry_number(sample.get(key))
+        if value is not None and value >= 0:
+            observation[key] = convert(value)
+    storage = _telemetry_number(sample.get("storage_write_bytes"))
+    return int(storage) if storage is not None and storage >= 0 else None
+
+
+def _progress_files(root, item, attempt_dir):
+    watched = {}
+
+    def record(path, file_stat):
+        if stat.S_ISREG(file_stat.st_mode) and not (
+                path.parent == attempt_dir and
+                (path.name == "telemetry.json" or path.name.startswith("telemetry.json.tmp."))):
+            watched[path] = file_stat
+
+    def scan(directory):
+        try:
+            with os.scandir(directory) as entries:
+                for entry in islice(entries, 64):
+                    try:
+                        record(directory / entry.name, entry.stat(follow_symlinks=False))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    out_dir = None
+    if item.get("out_dir"):
+        try:
+            out_dir = under_root(root, item["out_dir"], "out_dir").resolve()
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if out_dir is not None:
+        scan(out_dir)
+
+    for value in item.get("progress_paths") or ():
+        try:
+            path = Path(string_value(value, "progress path"))
+            if not path.is_absolute():
+                if out_dir is None:
+                    continue
+                path = under_root(out_dir, value, "progress path").resolve()
+            else:
+                path = absolute_path(value, "progress path").resolve()
+            file_stat = path.stat()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if stat.S_ISDIR(file_stat.st_mode):
+            if path != out_dir:
+                scan(path)
+        else:
+            record(path, file_stat)
+    return watched.values()
+
+
+def probe_attempt(root, item, sdk, dry_run, *, secrets=(), pod_count=1,
+                  telemetry_max_age_s=300, now=None):
     secrets = sorted(set(secrets) | set(getattr(sdk, "secrets", [])), key=len, reverse=True)
     job_id = item.get("external_job_id") or item.get("job_id")
     status_warnings = []
@@ -146,7 +236,10 @@ def probe_attempt(root, item, sdk, dry_run, *, secrets=(), pod_count=1):
     observation = {}
     if attempt_dir:
         multi_pod = (_extract_pod_count(job) or item.get("pod_count") or pod_count) > 1
-        names = ["run.log"] if log.strip() else _local_logs(attempt_dir, multi_pod, status_warnings)
+        if log.strip():
+            names = ["run.log", "run.rank-0.log"] if multi_pod else ["run.log"]
+        else:
+            names = _local_logs(attempt_dir, multi_pod, status_warnings)
         for name in names:
             try:
                 with under_root(attempt_dir, name, name).open("rb") as stream:
@@ -160,6 +253,15 @@ def probe_attempt(root, item, sdk, dry_run, *, secrets=(), pod_count=1):
             except (OSError, ValueError) as error:
                 if not isinstance(error, FileNotFoundError):
                     status_warnings.append(f"Could not read {name}: {error}")
+    storage_write_bytes = None
+    if attempt_dir:
+        storage_write_bytes = _read_telemetry(
+            attempt_dir, observation, telemetry_max_age_s, time.time() if now is None else now)
+    files = _progress_files(root, item, attempt_dir.resolve() if attempt_dir else None)
+    if files:
+        observation["progress_mtime"] = round(max(entry.st_mtime for entry in files), 3)
+    if files or storage_write_bytes is not None:
+        observation["progress_bytes"] = sum(entry.st_size for entry in files) + (storage_write_bytes or 0)
     with warnings.catch_warnings(record=True) as mapped_warnings:
         warnings.simplefilter("always")
         mapped_status = map_dlc_status(raw_status)
@@ -167,6 +269,10 @@ def probe_attempt(root, item, sdk, dry_run, *, secrets=(), pod_count=1):
         message = str(mapped_warnings[0].message)
         return None, sanitize(" | ".join([*status_warnings, message]), secrets)
     status, active, exit_code = mapped_status
+    if job is not None and status != "queued":
+        running_started_at = _iso_epoch(job.get("GmtRunningTime"))
+        if running_started_at is not None:
+            observation["running_started_at"] = running_started_at
     if not active and status != "cancelled" and done_exit is not None:
         if done_exit:
             status, exit_code = "failed", done_exit
@@ -194,6 +300,7 @@ def probe(request, sdk_factory, studio_factory=None):
         return failure(info["mount_error"], attempts={}, existing_done_tasks=[], gpus=[], **info)
     config = request["config"]
     dry_run = config.get("dry_run", False)
+    telemetry_interval = integer(config.get("telemetry_interval_s", 60), "telemetry_interval_s", 0)
     sdk = None if dry_run else sdk_factory()
     attempts = {}
     probe_warnings = []
@@ -203,7 +310,9 @@ def probe(request, sdk_factory, studio_factory=None):
         item = object_value(item, "active_attempts entry")
         task_id = string_value(item.get("task_id"), "task_id")
         try:
-            observation, warning = probe_attempt(root, item, sdk, dry_run, secrets=secrets, pod_count=config.get("pod_count", 1))
+            observation, warning = probe_attempt(
+                root, item, sdk, dry_run, secrets=secrets, pod_count=config.get("pod_count", 1),
+                telemetry_max_age_s=max(300, 3 * telemetry_interval))
         except Exception as error:
             observation, warning = None, redact_secrets(error)
         if observation is not None:
@@ -412,6 +521,65 @@ def _quota_probe_warning(method, error, config):
     return f"{method} failed: {error}"
 
 
+def analyze_quota_queue(jobs, *, resource_id=None, managed_job_ids=(),
+                        physical_free_pods=None, our_priority=None, now=None):
+    managed = set(managed_job_ids)
+    total = 0
+    external = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        status = STATUSES.get(str(job.get("Status")).strip().lower())
+        if status is None or status[0] != "queued":
+            continue
+        if resource_id and job.get("ResourceId") and job["ResourceId"] != resource_id:
+            continue
+        total += 1
+        job_id = job.get("JobId")
+        if not isinstance(job_id, str):
+            job_id = None
+        if job_id not in managed:
+            priority = job.get("Priority")
+            created_raw = job.get("GmtCreateTime")
+            created_ts = _iso_epoch(created_raw)
+            external.append((job_id, _extract_pod_count(job) or 1,
+                             priority if type(priority) is int else 0,
+                             created_ts,
+                             created_raw.strip() if isinstance(created_raw, str) and created_ts is not None else None))
+
+    if external:
+        job_id, pods, priority, created, created_iso = min(
+            external, key=lambda job: (-job[2], math.inf if job[3] is None else job[3], job[0] or ""))
+    else:
+        job_id = pods = priority = created = created_iso = None
+    free = physical_free_pods or 0
+    now = time.time() if now is None else now
+    blocked = pods is not None and (
+        (pods > free and (our_priority is None or priority >= our_priority)) or
+        (free > 0 and created is not None and now - created >= 300))
+    warning = None
+    if blocked:
+        queued_since = created_iso or (datetime.fromtimestamp(created, timezone.utc).isoformat()
+                                       if created is not None else "unknown")
+        warning = (f"Quota queue HoL-blocked by {job_id or 'an unknown job'} "
+                   f"({pods} pods, priority {priority}, queued since {queued_since}); {free} physical pods idle")
+    return {
+        "queued_jobs_total": total,
+        "external_queued_jobs": len(external),
+        "external_queued_pods": sum(job[1] for job in external),
+        "queue_head_blocked": blocked,
+        "queue_head_job_id": job_id,
+        "queue_head_pods": pods,
+        "queue_head_priority": priority,
+        "queue_head_created_at": created_iso,
+        "queue_warning": warning,
+    }
+
+
+def list_quota_queue(sdk):
+    return sdk.jobs(status="Queuing", show_own=False, start_time="1970-01-01T00:00:00Z")
+
+
 def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
                     max_concurrent_jobs, sdk=None, studio=None, dry_run=False, all_managed_job_ids=()):
     pods_per_job = integer(config.get("pod_count", 1), "pod_count", 1)
@@ -425,6 +593,8 @@ def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
     our_queued = sum(not _is_definitely_not_queued(obs) for obs in managed)
     managed_headroom = max(0, max_concurrent_jobs - active_managed)
     quota_headroom = managed_headroom
+    queue_headroom_jobs = None
+    queue_info = analyze_quota_queue(())
     pod_gpu = integer(config.get("pod_gpu") or 0, "pod_gpu")
     cluster_free_pods = None
     total_gpus = free_gpus = total_pods = None
@@ -482,15 +652,35 @@ def _slot_occupancy(slots, active_attempts, attempts_obs, config, *,
         if capacity_source != "max_concurrent_jobs":
             limit = config.get("max_queued_jobs")
             limit = max_concurrent_jobs if limit is None else integer(limit, "max_queued_jobs")
-            cluster_free_jobs = (cluster_free_pods or 0) // pods_per_job
-            quota_headroom = cluster_free_jobs + max(0, limit - our_queued)
+            queue_headroom_jobs = max(0, limit - our_queued)
+            if config.get("enable_queue_probe", True):
+                managed_ids = (*all_managed_job_ids, *(item.get("external_job_id") or item.get("job_id")
+                                                       for item in active_attempts))
+                try:
+                    queue_info = analyze_quota_queue(
+                        list_quota_queue(sdk), resource_id=config.get("resource_id"),
+                        managed_job_ids=managed_ids, physical_free_pods=cluster_free_pods,
+                        our_priority=config.get("priority"))
+                except Exception as error:
+                    capacity_warnings.append(f"ListJobs quota queue probe failed: {error}")
+    effective_free_pods = 0 if queue_info["queue_head_blocked"] else cluster_free_pods
+    if queue_info["queue_warning"]:
+        capacity_warnings.append(queue_info["queue_warning"])
+    if queue_headroom_jobs is not None:
+        cluster_free_jobs = (effective_free_pods or 0) // pods_per_job
+        quota_headroom = cluster_free_jobs + queue_headroom_jobs
     additional_free = min(len(unleased_slots), managed_headroom, quota_headroom)
     busy = set(unleased_slots[additional_free:])
     gpus = [{"index": slot, "memory_total_mb": 0, "memory_used_mb": 0,
              "utilization_pct": None, "external_pids": [], "external_busy": slot in busy}
             for slot in slots]
+    queue_info.pop("queued_jobs_total")
     capacity = {
-        "free_pods": cluster_free_pods,
+        "free_pods": effective_free_pods,
+        "physical_free_pods": cluster_free_pods,
+        "effective_free_pods": effective_free_pods,
+        "queue_headroom_jobs": queue_headroom_jobs,
+        **queue_info,
         "total_gpus": total_gpus,
         "free_gpus": free_gpus,
         "total_pods": total_pods,

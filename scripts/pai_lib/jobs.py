@@ -30,6 +30,92 @@ def task_environment(request):
     return {key: str(value) for key, value in env.items()}
 
 
+_TELEMETRY_LOOP = r'''
+_co_pause() {
+    sleep "$1" &
+    _co_sleep_pid=$!
+    trap 'kill "$_co_sleep_pid" 2>/dev/null || true; wait "$_co_sleep_pid" 2>/dev/null; exit 0' TERM
+    wait "$_co_sleep_pid"
+    trap - TERM
+}
+_co_pause "$_co_initial_wait"
+while kill -0 "$_co_parent_pid" 2>/dev/null; do
+    _co_smi=
+    if [ "$_co_accelerator" != cpu ]; then
+        if [ "$_co_accelerator" = ppu ] || command -v ppu-smi >/dev/null 2>&1; then
+            _co_smi=$(ppu-smi --query-ppu=utilization.ppu,memory.used,memory.total --format=csv,noheader,nounits) ||
+            _co_smi=$(ppu-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits) ||
+            _co_smi=$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits) ||
+            _co_smi=
+        else
+            _co_smi=$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits) ||
+            _co_smi=
+        fi
+    fi
+    _co_device_fields=$(printf '%s\n' "$_co_smi" | LC_ALL=C awk -F',' '
+        function numeric(value) { return value ~ /^[[:space:]]*[0-9]+(\.[0-9]+)?[[:space:]]*$/ }
+        NF == 3 {
+            valid = 0
+            if (numeric($1)) {
+                value = $1 + 0
+                if (value > max_util) max_util = value
+                sum_util += value
+                samples++
+                valid = 1
+            }
+            if (numeric($2)) {
+                if ($2 + 0 > max_used) max_used = $2 + 0
+                used = valid = 1
+            }
+            if (numeric($3)) {
+                if ($3 + 0 > max_total) max_total = $3 + 0
+                total = valid = 1
+            }
+            devices += valid
+        }
+        END {
+            printf "\"gpu_utilization_pct\":%s,\"gpu_utilization_avg_pct\":%s,",
+                (samples ? sprintf("%.6f", max_util + 0) : "null"),
+                (samples ? sprintf("%.6f", sum_util / samples) : "null")
+            printf "\"gpu_memory_used_mb\":%s,\"gpu_memory_total_mb\":%s,\"device_count\":%d",
+                (used ? sprintf("%.0f", int(max_used)) : "null"),
+                (total ? sprintf("%.0f", int(max_total)) : "null"), devices
+        }')
+    _co_write_bytes=null
+    if [ -d /proc ]; then
+        _co_write_bytes=$(awk -v self="$_co_self_pid" -v parent="$_co_parent_pid" '
+            BEGIN {
+                for (i = 1; i < ARGC; i++) {
+                    split(ARGV[i], parts, "/")
+                    if (parts[3] == self || parts[3] == parent) continue
+                    comm = "/proc/" parts[3] "/comm"
+                    name = ""
+                    getline name < comm
+                    close(comm)
+                    if (name == "tee") continue
+                    io = ARGV[i]
+                    while ((getline line < io) > 0) {
+                        if (line ~ /^write_bytes:[[:space:]]+[0-9]+$/) {
+                            sub(/^write_bytes:[[:space:]]+/, "", line)
+                            bytes += line
+                            found = 1
+                            break
+                        }
+                    }
+                    close(io)
+                }
+                printf "%s", (found ? sprintf("%.0f", bytes) : "null")
+            }' /proc/[0-9]*/io) || _co_write_bytes=null
+    fi
+    _co_ts=$(date +%s) &&
+        printf '{"ts":%s,%s,"storage_write_bytes":%s,"source":"pod_smi"}\n' \
+            "$_co_ts" "$_co_device_fields" "$_co_write_bytes" > "$telemetry_file.tmp.$$" &&
+        mv -f -- "$telemetry_file.tmp.$$" "$telemetry_file"
+    _co_pause "$_co_interval"
+done
+'''
+
+
 def wrapped_command(request, out_dir, attempt_dir):
     config = request["config"]
     rendered = string_value(request.get("rendered_cmd"), "rendered_cmd")
@@ -37,6 +123,7 @@ def wrapped_command(request, out_dir, attempt_dir):
     allow_errors = request.get("allow_shell_errors", False)
     if type(allow_errors) is not bool:
         raise ValueError("allow_shell_errors must be a boolean")
+    interval = integer(config.get("telemetry_interval_s", 60), "telemetry_interval_s", 0)
     quote = shlex.quote
     lines = [
         f"mkdir -p -- {quote(str(out_dir))} {quote(str(attempt_dir))} || exit $?",
@@ -53,6 +140,32 @@ def wrapped_command(request, out_dir, attempt_dir):
             f"  done_file={quote(str(attempt_dir / 'done.rank-'))}" + '"${NODE_RANK}.json"',
             'fi',
         ))
+    if interval:
+        lines.extend((
+            f"telemetry_file={quote(str(attempt_dir / 'telemetry.json'))}",
+            "_co_telem_pid=",
+            r'''_co_cleanup() {
+    if [ -n "$_co_telem_pid" ]; then
+        kill "$_co_telem_pid" 2>/dev/null || true
+        wait "$_co_telem_pid" 2>/dev/null || true
+        _co_telem_pid=
+        rm -f -- "$telemetry_file.tmp.$$" >/dev/null 2>&1 || true
+    fi
+}''',
+            "trap '_co_cleanup' EXIT",
+            'if [ "$NODE_RANK" = 0 ]; then' if config.get("pod_count", 1) > 1 else "if true; then",
+            '_co_parent_pid=${BASHPID:-$$}',
+            "(",
+            "set +e +u",
+            '_co_self_pid=${BASHPID:-$$}',
+            f"_co_accelerator={quote(request.get('accelerator') or '')}",
+            f"_co_initial_wait={min(5, interval)}",
+            f"_co_interval={interval}",
+        ))
+        if request.get("accelerator") == "ppu" and config.get("ppu_envsetup"):
+            lines.append(f"source {quote(config['ppu_envsetup'])} cuda >/dev/null 2>&1")
+        lines.extend((_TELEMETRY_LOOP, ") </dev/null >/dev/null 2>&1 &",
+                      "_co_telem_pid=$!", "fi"))
     lines.extend(("(", "set +e" if allow_errors else "set -e"))
     if request.get("accelerator") == "ppu" and config.get("ppu_envsetup"):
         lines.extend(("set +u", f"source {quote(config['ppu_envsetup'])} cuda >/dev/null",
@@ -71,6 +184,10 @@ def wrapped_command(request, out_dir, attempt_dir):
         rendered,
         ') 2>&1 | tee -- "$run_file"',
         'pipeline=( "${PIPESTATUS[@]}" )',
+    ))
+    if interval:
+        lines.append("_co_cleanup")
+    lines.extend((
         'rc=${pipeline[0]}',
         'if [ "$rc" = 0 ]; then rc=${pipeline[1]}; fi',
         'tmp="$done_file.tmp.$$"',
