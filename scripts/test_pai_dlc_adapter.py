@@ -56,6 +56,17 @@ class Model:
         assert self.fields["DisplayName"] and self.fields["UserCommand"]
 
 
+class UpdateJobRequest:
+    def __init__(self, *, accessibility=None, description=None, priority=None, user_command=None):
+        fields = {"accessibility": accessibility, "description": description,
+                  "priority": priority, "user_command": user_command}
+        self.fields = {key: value for key, value in fields.items() if value is not None}
+        self.validated = False
+
+    def validate(self):
+        self.validated = True
+
+
 class RuntimeOptions:
     def __init__(self, *, autoretry, max_attempts):
         assert autoretry is False and max_attempts == 1
@@ -98,13 +109,31 @@ class Client:
             raise ConnectionError('AccessKeySecret="opaque-fixture"; response lost')
         return result
 
+    def update_job_with_options(self, job_id, request, headers, runtime):
+        assert request.validated
+        result = self.reply("update_job", [job_id, request.fields], headers, runtime,
+                            {"RequestId": "request-update"})
+        scenario = self.scenario()
+        job = scenario.setdefault("job_details", {}).setdefault(job_id, {})
+        fields = {"accessibility": "Accessibility", "description": "Description",
+                  "priority": "Priority", "user_command": "UserCommand"}
+        for key, value in request.fields.items():
+            if fields[key] != scenario.get("update_mismatch"):
+                job[fields[key]] = value
+        Path(os.environ["MOCK_SCENARIO"]).write_text(json.dumps(scenario))
+        return result
+
     def get_job_with_options(self, job_id, request, headers, runtime):
         assert type(request.fields.get("need_detail")) is bool
         scenario = self.scenario()
         result = {"Status": scenario.get("status", "Succeeded"), "Accessibility": "PUBLIC",
                   "Pods": [{"PodId": "pod-1", "PodUid": "uid-1"}], **scenario.get("job", {}),
                   **scenario.get("job_details", {}).get(job_id, {})}
-        return self.reply("get_job", job_id, headers, runtime, result)
+        reply = self.reply("get_job", job_id, headers, runtime, result)
+        if job_id in scenario.get("job_details", {}) and scenario.get("post_update_get_error"):
+            assert request.fields["need_detail"] is True
+            raise RuntimeError(scenario["post_update_get_error"])
+        return reply
 
     def get_pod_logs_with_options(self, job_id, pod_id, request, headers, runtime):
         result = self.reply("get_pod_logs", [job_id, pod_id, request.fields],
@@ -182,7 +211,7 @@ class AdapterTest(unittest.TestCase):
                 "client": 'class Client:\n    def __init__(self, config):\n        self.config = config\n',
             },
             "alibabacloud_pai_dlc20201203": {
-                "models": ('from mock_sdk import Model\nListJobsRequest = CreateJobRequest = '
+                "models": ('from mock_sdk import Model, UpdateJobRequest\nListJobsRequest = CreateJobRequest = '
                            'GetJobRequest = GetPodLogsRequest = GetJobEventsRequest = GetPodEventsRequest = Model\n'),
                 "client": 'from mock_sdk import Client\n',
             },
@@ -1942,6 +1971,44 @@ command = shlex"""))
             [0, 1], [], {"extra": {"job_state": "queued"}}, {"quota_total_pods": 0, "max_queued_jobs": 1},
             max_concurrent_jobs=2, sdk=Mock(jobs=Mock(return_value=[])))
         self.assertEqual([slot["external_busy"] for slot in slots], [True, True])
+
+    def test_dlc_update_validates_fields_and_passes_only_supplied_values(self):
+        sdk = DLC.__new__(DLC)
+        request = Mock()
+        sdk.models = SimpleNamespace(UpdateJobRequest=Mock(return_value=request))
+        sdk.client = SimpleNamespace(update_job_with_options=Mock())
+        sdk.call = Mock(return_value={"RequestId": "updated"})
+
+        for fields in ({}, {"priority": True}, {"priority": 1.0}, {"priority": "1"},
+                       {"priority": 0}, {"priority": 10}, {"accessibility": "shared"},
+                       {"accessibility": 1}, {"description": 1}, {"user_command": 1}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                sdk.update("dlc-test", **fields)
+        sdk.models.UpdateJobRequest.assert_not_called()
+        sdk.call.assert_not_called()
+
+        result = sdk.update("dlc-test", accessibility=" private ", user_command="")
+        sdk.models.UpdateJobRequest.assert_called_once_with(accessibility="PRIVATE", user_command="")
+        request.validate.assert_called_once_with()
+        sdk.call.assert_called_once_with("update_job", "dlc-test", request)
+        self.assertEqual(result, {"RequestId": "updated"})
+
+    def test_dlc_update_rejects_missing_sdk_support_and_unsupported_fields(self):
+        sdk = DLC.__new__(DLC)
+        sdk.call = Mock()
+        sdk.models = SimpleNamespace()
+        sdk.client = SimpleNamespace(update_job_with_options=Mock())
+        message = "UpdateJobRequest is unavailable in alibabacloud_pai_dlc20201203"
+        with self.assertRaisesRegex(ImportError, message):
+            sdk.update("dlc-test", priority=1)
+        sdk.models.UpdateJobRequest = lambda *, priority: SimpleNamespace(priority=priority)
+        del sdk.client.update_job_with_options
+        with self.assertRaisesRegex(ImportError, message):
+            sdk.update("dlc-test", priority=1)
+        sdk.client.update_job_with_options = Mock()
+        with self.assertRaises(TypeError):
+            sdk.update("dlc-test", priority=1, description="")
+        sdk.call.assert_not_called()
 
     def test_paginated_dlc_jobs_and_strict_request_models(self):
         sdk = object.__new__(DLC)

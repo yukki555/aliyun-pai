@@ -63,7 +63,7 @@ def summarize_job(job):
     command_lines = (job.get("UserCommand") or "").splitlines()
     command_preview = " ; ".join(line.strip() for line in command_lines if line.strip())[:120]
     return {
-        **{key: job.get(key) for key in ("JobId", "Status", "DisplayName")},
+        **{key: job.get(key) for key in ("JobId", "Status", "Priority", "DisplayName")},
         "Pods": count if count is not None else len(pods),
         **{key: _first(job.get("Request" + key), resources.get(key)) for key in ("GPU", "CPU", "Memory")},
         "User": _first(job.get("Username"), job.get("UserId")),

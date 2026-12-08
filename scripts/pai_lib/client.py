@@ -209,6 +209,30 @@ class DLC(_SDK):
         body = self.call("create_job", request)
         return body if dry_run else body["JobId"]
 
+    def update(self, job_id, *, priority=None, accessibility=None, description=None, user_command=None):
+        if all(value is None for value in (priority, accessibility, description, user_command)):
+            raise ValueError("At least one update field is required.")
+        if priority is not None and (type(priority) is not int or not 1 <= priority <= 9):
+            raise ValueError("Priority must be an integer from 1 to 9.")
+        if accessibility is not None:
+            accessibility = accessibility.strip().upper() if isinstance(accessibility, str) else None
+            if accessibility not in ("PUBLIC", "PRIVATE"):
+                raise ValueError("Accessibility must be PUBLIC or PRIVATE.")
+        if description is not None and not isinstance(description, str):
+            raise ValueError("Description must be a string.")
+        if user_command is not None and not isinstance(user_command, str):
+            raise ValueError("User command must be a string.")
+
+        model = getattr(self.models, "UpdateJobRequest", None)
+        if model is None or not hasattr(self.client, "update_job_with_options"):
+            raise ImportError("UpdateJobRequest is unavailable in alibabacloud_pai_dlc20201203")
+        fields = {"priority": priority, "accessibility": accessibility,
+                  "description": description, "user_command": user_command}
+        request = model(**{key: value for key, value in fields.items() if value is not None})
+        if hasattr(request, "validate"):
+            request.validate()
+        return self.call("update_job", job_id, request)
+
     def get(self, job_id, *, need_detail=True):
         body = self.call("get_job", job_id, _model(self.models.GetJobRequest, need_detail=need_detail))
         return body.get("Job", body)

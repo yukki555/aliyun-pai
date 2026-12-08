@@ -31,7 +31,7 @@ Entrypoints:
 
 - **Never Write Ad-Hoc Inline Python/Bash PAI Scripts**: Do **not** write `python3 -c` parsers, inline `alibabacloud_*` SDK snippets, manual `sleep`/`while` polling loops, or raw `ssh ... ppu-smi/nvidia-smi/df/ps` one-liners for routine PAI checks. Always call `scripts/pai_ctl.py` with query flags—it returns concise, readable tables by default and structured JSON with `--format json`.
 - **Auto-Resolve Server SSH Targets & Private Overlays**: Never hardcode user DSW IPs, SSH ports, or private cluster IDs in this skill—DSW IPs rotate across restarts and private workspace/quota/VPC/mount settings belong outside Git. Store private profile overrides in `~/.config/aliyun-pai/profiles.json` (`chmod 600`, see [examples/local-profiles-example.json](examples/local-profiles-example.json), overridable via `--profiles-file` / `PAI_PROFILES_FILE` / workspace `aliyun-pai.local.json`). When run from a workspace with `AGENTS.md`, `pai_ctl.py` automatically resolves `Hangzhou` / `Ulanqab` / `Shanghai` SSH targets & ports, selects a working remote Python with Aliyun SDKs, bypasses gateway `http_proxy`/`https_proxy`, and uses fast `-vpc` endpoints automatically. Explicit `--gateway root@<IP> [--gateway-port <PORT>]` always overrides auto-discovery.
-- **Global Flags Work Anywhere**: `-p/--profile` (`hz`/`hangzhou-ppu`, `wlcb`/`ulanqab-a100`, `sh`/`shanghai-l20z`), `-f/--format` (`table`|`json`), `--gateway`, `--timeout`, `--vpc`/`--public-endpoint` are accepted **before or after** any subcommand. Job-targeted commands (`inspect`, `events`, `logs`, `triage`, `wait`, `stop`) accept either positional `<job_id>` or `--job-id <job_id>`.
+- **Global Flags Work Anywhere**: `-p/--profile` (`hz`/`hangzhou-ppu`, `wlcb`/`ulanqab-a100`, `sh`/`shanghai-l20z`), `-f/--format` (`table`|`json`), `--gateway`, `--timeout`, `--vpc`/`--public-endpoint` are accepted **before or after** any subcommand. Job-targeted commands (`inspect`, `update`, `events`, `logs`, `triage`, `wait`, `stop`) accept either positional `<job_id>` or `--job-id <job_id>`.
 
 ### High-Frequency `pai_ctl.py` Quick Reference (`CTL=~/.gemini/config/skills/aliyun-pai/scripts/pai_ctl.py`)
 
@@ -42,9 +42,13 @@ python3 -B "$CTL" overview --include-host
 # DSW host health (auto-locates ppu-smi / nvidia-smi / DSW tmux, CPFS/OSS disk, training procs)
 python3 -B "$CTL" host -p hz [--check-sdks]
 
-# Quota / node GPU histogram & active/filtered DLC jobs (Active or comma-separated statuses)
+# Quota / node GPU histogram & active/filtered DLC jobs (table includes Priority; --status Active covers all queuing/running states; --since accepts 24h/7d or ISO-8601 e.g. 2026-12-08T00:00:00+08:00; default lists workspace jobs unless --show-own)
 python3 -B "$CTL" quota -p hz
 python3 -B "$CTL" jobs -p hz --status Active --limit 20 [--name SUBSTR] [--user SUBSTR] [--gpu-min N] [--since 24h]
+
+# Update an existing DLC job (--priority 1..9, --accessibility PUBLIC|PRIVATE, --description TEXT; auto-verifies via GetJob)
+python3 -B "$CTL" update -p hz --job-id <job_id> --priority 6 [--accessibility PUBLIC] [--description TEXT]
+# Tip: Run `python3 -B "$CTL" <subcommand> --help` for exact flags instead of reading `pai_lib/*.py` source.
 
 # One-shot diagnostics (inspect + pods + job/pod events + failed-pod-first multiline logs)
 python3 -B "$CTL" triage -p hz <job_id> [--max-events 30] [--max-lines 120]

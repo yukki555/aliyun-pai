@@ -1,7 +1,9 @@
 """Operator CLI and gateway subprocess tests."""
 
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -63,9 +65,9 @@ class OperatorTest(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.enable_sdk(
-            jobs=[{"JobId": "dlc-test", "DisplayName": "fixture", "Status": "Succeeded"}],
+            jobs=[{"JobId": "dlc-test", "DisplayName": "fixture", "Status": "Succeeded", "Priority": 3}],
             inventory={"Running": [{"JobId": "dlc-test", "PodCount": 2}]},
-            job={"JobId": "dlc-test", "DisplayName": "fixture", "UserCommand": "echo fixture",
+            job={"JobId": "dlc-test", "DisplayName": "fixture", "Priority": 3, "UserCommand": "echo fixture",
                  "Envs": {"TEST_TOKEN": "opaque-operator-token"}, "JobSpecs": [
                      {"Type": "Worker", "Image": "fixture", "PodCount": 1, "PodId": "drop-me"}],
                  "Pods": [{"PodId": "worker-1"}, {"PodId": "master-0"},
@@ -141,8 +143,16 @@ class OperatorTest(unittest.TestCase):
                             if key == "template":
                                 self.assertNotIn("JobId", output[key])
                                 self.assertNotIn("PodId", output[key]["JobSpecs"][0])
+                                self.assertEqual(output["summary"]["Priority"], 3)
+                            if key == "jobs":
+                                self.assertEqual(output["summary"][0]["Priority"], 3)
                         else:
                             self.assertIn(table_text, output)
+                            if key == "jobs":
+                                self.assertIn("JobId\tStatus\tPriority\tDisplayName", output)
+                                self.assertIn("dlc-test\tSucceeded\t3\tfixture", output)
+                            if key == "template":
+                                self.assertIn("Priority\t3", output.splitlines())
                     self.assertEqual(json.loads(intent.read_text())["job_id"], "dlc-test")
                     self.assertEqual((dest / "file").read_text(), "snapshot")
                     self.assertFalse((dest / "obsolete.pyc").exists())
@@ -490,6 +500,81 @@ class OperatorTest(unittest.TestCase):
                 self.assertIn("Conflicting job IDs", self.cli(command, "first", "--job-id", "second",
                                                               success=False)["error"])
                 self.assertIn("A job ID is required", self.cli(command, success=False)["error"])
+
+    def test_update_in_both_formats_and_execution_modes(self):
+        for gateway in (False, True):
+            for mode in ("json", "table"):
+                with self.subTest(gateway=gateway, mode=mode):
+                    job_args = ["--job-id", "dlc-test"] if gateway else ["dlc-test"]
+                    priority = 9 if mode == "json" else 1
+                    output = self.cli("update", *job_args, "--priority", str(priority),
+                                      "--accessibility", "pRiVaTe", "--description", "",
+                                      mode=mode, gateway=gateway)
+                    if mode == "json":
+                        self.assertTrue(output["ok"])
+                        self.assertEqual(output["job_id"], "dlc-test")
+                        self.assertEqual(output["request_id"], "request-update")
+                        self.assertEqual(output["updated"], {"Priority": priority, "Accessibility": "PRIVATE",
+                                                             "Description": ""})
+                        self.assertEqual(output["summary"]["Priority"], priority)
+                        self.assertEqual(output["job"]["Description"], "")
+                        self.assertNotIn("warnings", output)
+                    else:
+                        self.assertIn("request id\trequest-update", output.splitlines())
+                        self.assertIn(f"Priority\t{priority}", output.splitlines())
+                        self.assertIn('"Accessibility": "PRIVATE"', output)
+                        self.assertNotIn("\njob\t", output)
+                    self.assertEqual(self.fixture.calls()[-2:], [
+                        ["update_job", ["dlc-test", {"priority": priority, "accessibility": "PRIVATE",
+                                                     "description": ""}], [False, 1]],
+                        ["get_job", "dlc-test", [False, 1]],
+                    ])
+        full = self.cli("update", "dlc-test", "--description", "updated", "--full", mode="table")
+        self.assertIn("\njob\t", full)
+        self.assertEqual(self.fixture.calls()[-2][1], ["dlc-test", {"description": "updated"}])
+
+    def test_update_rejects_invalid_arguments_before_transport_or_sdk(self):
+        with mock.patch.object(operator, "_prepare_config") as prepare, \
+                mock.patch.object(operator, "DLC") as sdk, \
+                mock.patch.object(operator, "run_ctl_gateway") as gateway:
+            for flags, message in (((), "At least one update option"),
+                                   (("--job-id", "other", "--priority", "1"), "Conflicting job IDs")):
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, message):
+                    operator._load_and_execute(operator.parser().parse_args(["update", "dlc-test", *flags]))
+            for flags in (("--priority", "0"), ("--priority", "10"), ("--priority", "1.5"),
+                          ("--accessibility", "shared")):
+                with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as raised:
+                        operator.main(["update", "dlc-test", *flags])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(flags[0], stderr.getvalue())
+            prepare.assert_not_called()
+            sdk.assert_not_called()
+            gateway.assert_not_called()
+
+    def test_update_reports_post_update_get_mismatch(self):
+        self.update_scenario(update_mismatch="Priority")
+        result = self.cli("update", "dlc-test", "--priority", "6", "--accessibility", "private")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["updated"], {"Priority": 6, "Accessibility": "PRIVATE"})
+        self.assertEqual(result["summary"]["Priority"], 3)
+        self.assertEqual(result["job"]["Accessibility"], "PRIVATE")
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertRegex(result["warnings"][0], "UpdateJob succeeded.*GetJob.*Priority")
+
+    def test_update_reports_sanitized_post_update_get_failure(self):
+        self.update_scenario(post_update_get_error='job read failed with AccessKeySecret="verification-secret"')
+        result = self.cli("update", "--job-id", "dlc-test", "--priority", "6", gateway=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["request_id"], "request-update")
+        self.assertEqual(result["updated"], {"Priority": 6})
+        self.assertNotIn("summary", result)
+        self.assertNotIn("job", result)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertRegex(result["warnings"][0], "UpdateJob succeeded.*GetJob verification failed.*job read failed")
+        self.assertNotIn("verification-secret", result["warnings"][0])
+        self.assertIn("[REDACTED]", result["warnings"][0])
+        self.assertEqual([action for action, _, _ in self.fixture.calls()], ["update_job", "get_job"])
 
     def test_jobs_filters_deduplicate_sort_and_limit(self):
         inventory = {
@@ -909,12 +994,14 @@ class OperatorTest(unittest.TestCase):
 
     def test_overview_worker_reuses_active_inventory(self):
         self.update_scenario(inventory={"Running": [{"JobId": "dlc-test", "PodCount": 2,
-                                                     "Status": "Running", "RequestGPU": 16}]})
+                                                     "Status": "Running", "RequestGPU": 16, "Priority": 3}]})
         result = self.cli("overview", "--profiles", "hz", "--limit", "1", "--include-dsw", gateway=True)
         cluster = result["clusters"][0]
         self.assertEqual(cluster["active_pods"], 2)
         self.assertEqual(cluster["active_gpus"], 16)
         self.assertEqual(cluster["active_jobs"][0]["JobId"], "dlc-test")
+        self.assertEqual(cluster["active_jobs"][0]["Priority"], 3)
+        self.assertIn("dlc-test\tRunning\t3\t", operator._table(result, "overview"))
         self.assertEqual(cluster["dsw"][0]["InstanceName"], "Notebook")
         self.assertEqual(cluster["active_status_counts"]["Running"], 1)
         statuses = [fields["status"] for action, fields, _ in self.fixture.calls() if action == "list_jobs"]
@@ -1071,6 +1158,20 @@ class GatewayTransportTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Worker exited with 255: Connection closed by"):
                     gateway.run_ctl_gateway(self.CONFIG, command, {})
                 self.assertEqual(run.call_count, attempts)
+
+    @mock.patch.dict(os.environ, {"PAI_SSH_MUX": "0"})
+    @mock.patch.object(gateway, "_SSH_RETRY_DELAYS", (0.0, 0.0))
+    def test_update_does_not_retry_transient_or_ambiguous_ssh_failures(self):
+        for config, outcome, error in (
+                (self.CONFIG, subprocess.CompletedProcess([], 255, b"", self.TRANSIENT), RuntimeError),
+                (self.AUTO_CONFIG, subprocess.CompletedProcess([], 255, b"", b""), RuntimeError),
+                (self.AUTO_CONFIG, subprocess.TimeoutExpired("ssh", 10), TimeoutError)):
+            with self.subTest(outcome=outcome), \
+                    mock.patch.object(gateway.subprocess, "run", side_effect=[outcome]) as run:
+                with self.assertRaises(error):
+                    gateway.run_ctl_gateway(config, "update", {"job_id": "dlc-test", "priority": 6},
+                                            timeout_s=10)
+                run.assert_called_once()
 
     def test_ssh_retries_share_timeout_and_preserve_last_error_when_backoff_does_not_fit(self):
         now = 0.0

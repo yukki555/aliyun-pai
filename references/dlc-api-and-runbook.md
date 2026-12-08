@@ -29,6 +29,18 @@ All fields map directly to `alibabacloud_pai_dlc20201203.models.CreateJobRequest
 - Older SDK responses may wrap `Jobs` as `{"Job": [...]}` instead of a list; `pai_lib/client.py:extract_jobs()` handles both.
 - Always call `GetJobRequest(need_detail=True)` to inspect `Pods`, `DataSources`, `UserVpc`, `ReasonCode`, `ReasonMessage`, and `SubStatus`.
 
+### Update an existing job with `UpdateJob`
+
+Run `pai_ctl.py update <job_id> --priority 6 --accessibility PUBLIC --description "Training run"` with at least one of the following options.
+
+| CLI option | DLC API field | Accepted value |
+|---|---|---|
+| `--priority` | `Priority` | Integer from 1 to 9. |
+| `--accessibility` | `Accessibility` | `PUBLIC` or `PRIVATE`, case-insensitive. |
+| `--description` | `Description` | Text. Pass `--description ""` to submit an empty description. |
+
+The command reports the request ID and verifies the submitted fields with `GetJob`. A mismatch or read failure adds a warning while preserving the successful update result. The `jobs`, `inspect`, `overview`, and `update` summaries show the reported priority. Use `update --full` to include the verified job in table output.
+
 ---
 
 ## 2. `PyTorchJob` Distributed Env Contract & Multi-Pod Safety
